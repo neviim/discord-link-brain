@@ -16,8 +16,12 @@
 # Rodar UMA VEZ, no servidor, logado como o usuário que vai fazer deploy
 # (ex: neviim) — pede sudo interativamente, por isso precisa de -t:
 #
-#   scp deploy/bootstrap-servidor.sh neviim@192.168.15.17:/tmp/dlb-bootstrap.sh
-#   ssh -t neviim@192.168.15.17 'bash /tmp/dlb-bootstrap.sh'
+# Para servidor Ubuntu com sudo. O ZimaCube (192.168.15.10, produção desde
+# 08/12/2026) foi montado à mão — ver "Servidor de produção: ZimaCube" em
+# docs/OPERACAO.md.
+#
+#   scp deploy/bootstrap-servidor.sh neviim@<servidor>:/tmp/dlb-bootstrap.sh
+#   ssh -t neviim@<servidor> 'bash /tmp/dlb-bootstrap.sh'
 #
 # Depois de rodar com sucesso, pode apagar /tmp/dlb-bootstrap.sh.
 set -euo pipefail

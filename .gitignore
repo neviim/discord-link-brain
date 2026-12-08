@@ -6,6 +6,7 @@
 .state/
 # Lock do deploy/deploy.sh — nasce na raiz em produção a cada execução, nunca é código.
 /.deploy.lock
+/.docker-cli/
 __pycache__/
 *.pyc
 .venv/

@@ -2,6 +2,40 @@
 
 Rodar, agendar, recuperar histórico e resolver problema.
 
+## Servidor de produção: ZimaCube
+
+Desde 08/12/2026 a produção roda no ZimaCube (ZimaOS), ao lado do Obsidian web.
+Até então rodava no ghost-04 (192.168.15.17), que ficou parado com os containers
+removidos; o backup da virada está lá em `~/backups/dlb-migracao-zimaos-20261208/`.
+
+| O quê | Onde |
+|---|---|
+| Host | `neviim@192.168.15.10` |
+| Projeto (clone git) | `/DATA/AppData/discord-link-brain` (no ZimaOS o `/` é somente-leitura) |
+| Vault | `/DATA/AppData/obsidian/config/ObsidianVault/homelabvault`, o mesmo que o Obsidian web abre em `https://192.168.15.10:15324/` |
+| Logins do Claude e do Codex | `/DATA/AppData/discord-link-brain-login/{claude,codex}` |
+| Binários | `bin/claude` e `bin/codex` dentro do projeto |
+| Deploy | `deploy/deploy.sh` (o padrão já é este host) |
+
+**Por que o `.env` fixa `DLB_UID=1000`.** O vault pertence ao container do
+Obsidian (`PUID=1000`), e o usuário do SSH é o 999. Rodando como 999, o dlb não
+grava no vault. Por isso os logins ficam numa pasta própria com dono 1000, em vez
+do `$HOME` do usuário. Seu usuário não tem escrita nessas pastas: para mexer nelas,
+use um container (`docker run --rm -u 1000:1000 -v ...`), porque o usuário está no
+grupo `docker` e o `sudo` pede senha.
+
+**Refazer um login.** É preciso entrar com o mesmo UID e a mesma pasta do pipeline:
+
+```bash
+cd /DATA/AppData/discord-link-brain
+./dlb.sh prod run shell -c "claude auth login --claudeai"   # cole o código que a página mostrar
+./dlb.sh prod run shell -c "codex login --device-auth"      # digite o código no navegador
+```
+
+**Atualizar os binários.** O ZimaOS não tem o Claude Code nem o Node instalados
+no host, então o cron do `refresh-claude.sh` não se aplica aqui. Para atualizar,
+copie a versão nova para `bin/claude` ou `bin/codex` e rode `./dlb.sh prod up`.
+
 ## Os dois modos
 
 | | dev | prod |

@@ -31,6 +31,14 @@ info() { printf '\033[2m%s\033[0m\n' "$*" >&2; }
 
 [[ -f .env ]] || die "não há .env. Rode: cp .env.example .env && \$EDITOR .env"
 
+# Config do docker CLI ilegível (no ZimaOS o $HOME é /DATA e /DATA/.docker é de
+# outro usuário): o docker não carrega a config e, junto, deixa de achar o plugin
+# `compose` — "'compose' is not a docker command". Usa uma config própria.
+if [[ -z "${DOCKER_CONFIG:-}" && -e "$HOME/.docker" && ! -r "$HOME/.docker" ]]; then
+    export DOCKER_CONFIG="$PROJECT_DIR/.docker-cli"
+    mkdir -p "$DOCKER_CONFIG"
+fi
+
 # Lê uma chave do .env sem executá-lo (o valor pode conter espaço, # e aspas).
 env_get() {
     local key="$1" line

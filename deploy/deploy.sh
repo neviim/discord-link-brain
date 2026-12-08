@@ -81,6 +81,12 @@ remote_script=$(cat <<REMOTE
 set -euo pipefail
 cd '$DEPLOY_DIR'
 
+# Mesma salvaguarda do dlb.sh: config do docker CLI ilegível (ZimaOS) esconde o
+# plugin compose e enche a saída de avisos nos docker inspect abaixo.
+if [[ -z "\${DOCKER_CONFIG:-}" && -e "\$HOME/.docker" && ! -r "\$HOME/.docker" ]]; then
+    export DOCKER_CONFIG="\$PWD/.docker-cli"; mkdir -p "\$DOCKER_CONFIG"
+fi
+
 exec 9>.deploy.lock
 flock -n 9 || { echo "outro deploy já em andamento em $DEPLOY_DIR" >&2; exit 1; }
 
