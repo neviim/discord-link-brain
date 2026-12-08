@@ -60,7 +60,19 @@ export DLB_HOST_VAULT
 
 TIMEZONE="$(env_get TIMEZONE)"; export TIMEZONE="${TIMEZONE:-UTC}"
 
-DLB_UID="$(id -u)"; DLB_GID="$(id -g)"; export DLB_UID DLB_GID
+# Quem o container é. Padrão: você, para os arquivos do vault saírem com o seu
+# dono. O .env pode fixar outro quando o vault pertence a outro usuário — no
+# ZimaOS ele é do container do Obsidian (PUID 1000), e o usuário do SSH é 999:
+# rodando como 999, o dlb não consegue gravar no vault.
+DLB_UID="${DLB_UID:-$(env_get DLB_UID)}"; DLB_UID="${DLB_UID:-$(id -u)}"
+DLB_GID="${DLB_GID:-$(env_get DLB_GID)}"; DLB_GID="${DLB_GID:-$(id -g)}"
+export DLB_UID DLB_GID
+
+# Pastas de login dos CLIs de LLM. Padrão: as do seu $HOME no host. O .env pode
+# apontar outras — necessário quando o container roda com outro UID, porque o
+# CLI grava o token renovado ali e precisa ser dono da pasta.
+DLB_CLAUDE_HOME_ENV="$(env_get DLB_CLAUDE_HOME)"
+DLB_CODEX_HOME_ENV="$(env_get DLB_CODEX_HOME)"
 
 # ------------------------------------------------------------------ claude ---
 # Só monta o login do host quando o backend realmente é o CLI. Com `anthropic`
@@ -78,7 +90,7 @@ if [[ "$LLM_BACKEND" == "claude-cli" ]]; then
         # readlink -f: o docker monta o alvo do link, e o link do claude aponta
         # para um caminho versionado que muda a cada atualização.
         DLB_CLAUDE_BIN="$(readlink -f "$claude_bin")"
-        DLB_CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+        DLB_CLAUDE_HOME="${DLB_CLAUDE_HOME_ENV:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
         [[ -d "$DLB_CLAUDE_HOME" ]] \
             || die "não achei $DLB_CLAUDE_HOME — rode \`claude\` uma vez no host"
         export DLB_CLAUDE_BIN DLB_CLAUDE_HOME
@@ -101,7 +113,7 @@ if [[ "$SINTESE_BACKEND" == "codex" ]]; then
     fi
     if [[ -n "$codex_bin" && -x "$codex_bin" ]]; then
         DLB_CODEX_BIN="$(readlink -f "$codex_bin")"
-        DLB_CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+        DLB_CODEX_HOME="${DLB_CODEX_HOME_ENV:-${CODEX_HOME:-$HOME/.codex}}"
         [[ -d "$DLB_CODEX_HOME" ]] \
             || die "não achei $DLB_CODEX_HOME — rode \`codex\` uma vez no host"
         export DLB_CODEX_BIN DLB_CODEX_HOME

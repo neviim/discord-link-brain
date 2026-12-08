@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Backup do vault Obsidian de PRODUÇÃO do discord-link-brain para esta máquina.
 #
-# Origem : ghost-04 (192.168.15.17):~/Documents/Obsidian/vault
+# Origem : ZimaCube (192.168.15.10):/DATA/AppData/obsidian/config/ObsidianVault/homelabvault
+#          (até 08/12/2026: ghost-04 192.168.15.17:~/Documents/Obsidian/vault)
 # Destino: /media/neviim/Daw&Samplers/__Obsidian-2026_OFICIAL/Backup-Producao-DLB/vault
 #
 # - Espelho fiel (rsync --delete): o destino fica idêntico à produção.
@@ -20,10 +21,10 @@
 #   DLB_BKP_RETENCAO_DIAS, DLB_BKP_LOG
 set -euo pipefail
 
-HOST="${DLB_BKP_HOST:-192.168.15.17}"
+HOST="${DLB_BKP_HOST:-192.168.15.10}"
 USUARIO="${DLB_BKP_USER:-neviim}"
 CHAVE="${DLB_BKP_CHAVE:-$HOME/.ssh/id_ed25519_dev}"
-ORIGEM="${DLB_BKP_ORIGEM:-Documents/Obsidian/vault}"   # relativo ao $HOME remoto
+ORIGEM="${DLB_BKP_ORIGEM:-/DATA/AppData/obsidian/config/ObsidianVault/homelabvault}"   # absoluto, ou relativo ao $HOME remoto
 MOUNT="${DLB_BKP_MOUNT:-/media/neviim/Daw&Samplers}"
 BASE="${DLB_BKP_DESTINO:-$MOUNT/__Obsidian-2026_OFICIAL/Backup-Producao-DLB}"
 RETENCAO_DIAS="${DLB_BKP_RETENCAO_DIAS:-30}"
@@ -43,7 +44,7 @@ falha() { log ERRO "$1"; exit 1; }
 exec 9>"$LOCK"
 flock -n 9 || { log AVISO "outra execução em andamento — saindo"; exit 0; }
 
-log INFO "início: ${USUARIO}@${HOST}:~/${ORIGEM} -> ${DESTINO}"
+log INFO "início: ${USUARIO}@${HOST}:${ORIGEM} -> ${DESTINO}"
 
 mountpoint -q "$MOUNT" || falha "disco de destino não montado em '$MOUNT' — backup não executado"
 
@@ -51,8 +52,9 @@ mountpoint -q "$MOUNT" || falha "disco de destino não montado em '$MOUNT' — b
 [[ -r "$CHAVE" ]] || falha "chave SSH '$CHAVE' não encontrada"
 SSH_OPTS=(-i "$CHAVE" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15
           -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
-ssh "${SSH_OPTS[@]}" "${USUARIO}@${HOST}" "test -d ~/'${ORIGEM}'" \
-    || falha "sem acesso SSH a ${HOST} ou origem ~/${ORIGEM} inexistente"
+# `cd ~ &&` faz o mesmo teste valer para origem relativa ao $HOME e absoluta.
+ssh "${SSH_OPTS[@]}" "${USUARIO}@${HOST}" "cd ~ && test -d '${ORIGEM}'" \
+    || falha "sem acesso SSH a ${HOST} ou origem ${ORIGEM} inexistente"
 
 mkdir -p "$DESTINO" "$VERSOES"
 

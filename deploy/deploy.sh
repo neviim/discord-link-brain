@@ -23,18 +23,17 @@
 # o servidor pela metade.
 #
 # Configuração (variáveis de ambiente, todas com default sensato pra este repo):
-#   DLB_SSH_HOST      (default: 192.168.15.17)
+#   DLB_SSH_HOST      (default: 192.168.15.10 — ZimaCube/ZimaOS, desde 08/12/2026)
 #   DLB_SSH_USER      (default: neviim)
-#   DLB_SSH_KEY       (default: ~/.ssh/ytr_deploy — mesma chave do youtube-radar,
-#                      mesmo destino neviim@192.168.15.17, sem motivo pra duplicar)
-#   DLB_DEPLOY_DIR    (default: /opt/discord-link-brain)
+#   DLB_SSH_KEY       (default: ~/.ssh/ytr_deploy se existir; senão a chave padrão do ssh)
+#   DLB_DEPLOY_DIR    (default: /DATA/AppData/discord-link-brain — no ZimaOS o / é somente-leitura)
 #   DLB_DEPLOY_BRANCH (default: master)
 set -euo pipefail
 
-SSH_HOST="${DLB_SSH_HOST:-192.168.15.17}"
+SSH_HOST="${DLB_SSH_HOST:-192.168.15.10}"
 SSH_USER="${DLB_SSH_USER:-neviim}"
 SSH_KEY="${DLB_SSH_KEY:-$HOME/.ssh/ytr_deploy}"
-DEPLOY_DIR="${DLB_DEPLOY_DIR:-/opt/discord-link-brain}"
+DEPLOY_DIR="${DLB_DEPLOY_DIR:-/DATA/AppData/discord-link-brain}"
 BRANCH="${DLB_DEPLOY_BRANCH:-master}"
 
 info() { printf '\033[2m%s\033[0m\n' "$*" >&2; }
