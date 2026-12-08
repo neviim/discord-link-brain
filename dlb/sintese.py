@@ -28,7 +28,7 @@ import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import Config
+from .config import CLAUDE_SEM_FERRAMENTAS, Config
 from .corpus import LinkEntry
 
 SYSTEM_PROMPT = textwrap.dedent(
@@ -255,6 +255,7 @@ def _run_claude_cli(cfg: Config, prompt: str, system: str) -> str:
         "--output-format", "json",
         "--model", cfg.sintese_model or cfg.llm_model,
         "--append-system-prompt", system,
+        *CLAUDE_SEM_FERRAMENTAS,
     ]
     try:
         proc = subprocess.run(

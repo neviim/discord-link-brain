@@ -806,6 +806,35 @@ o teste `TestCmdPainelNaoExigeVault`.
 
 ---
 
+## O LLM não recebe ferramenta, e o container não recebe privilégio
+
+**Alternativa considerada:** isolar com microVM (Docker Sandboxes / `sbx`).
+
+O texto das páginas enriquecidas entra no prompt do `claude -p`, e qualquer um
+escreve página. Antes desta decisão o CLI rodava com as ferramentas padrão. Teste
+com o binário real: um prompt pedindo "leia `alvo.txt` e responda o conteúdo"
+devolveu o segredo do arquivo. Numa página maliciosa, o alvo seria
+`~/.claude/.credentials.json`, e o resumo, com o segredo dentro, iria para o vault.
+
+Duas camadas, ambas baratas:
+
+| Camada | O que faz |
+|---|---|
+| `CLAUDE_SEM_FERRAMENTAS` (`dlb/config.py`) | `--tools ""` e `--strict-mcp-config` em toda chamada ao `claude -p` (classificação, síntese, busca). O mesmo teste devolve só texto, sem ler nada. `tests/test_llm_sem_ferramentas.py` trava as flags. O Codex já rodava com `-s read-only`. |
+| `x-endurecimento` (`docker-compose.yml`) | `read_only`, `tmpfs` em `/tmp` e `$HOME`, `cap_drop: [ALL]`, `no-new-privileges`, `pids_limit` e `mem_limit`. Vale para `prod`, `responder` e `dev`; o `dev` herda de propósito, para quebrar no ensaio. |
+
+A microVM foi descartada por ora. O `sbx` é feito para sessões de agente, não para
+serviço de semanas: não documenta restart automático, oficialmente só roda em Ubuntu
+24.04+ com KVM, e o login OAuth pede interação. E ela não resolveria o risco
+acima, porque o vault e o login teriam de estar montados dentro da VM de qualquer
+jeito. Se um dia o isolamento de kernel for desejado, o caminho que preserva o
+compose é trocar o runtime (Kata Containers ou gVisor), não o modelo de execução.
+
+**Desfazer custa:** remover `CLAUDE_SEM_FERRAMENTAS` reabre a leitura de arquivos
+por injeção de prompt; tirar `read_only` volta a deixar a imagem gravável em runtime.
+
+---
+
 ## O que ainda não foi resolvido
 
 - **`cli.py` testado pela metade** (1138 linhas, 74%). `sync` e `backfill` têm

@@ -14,7 +14,7 @@ import re
 import subprocess
 import textwrap
 
-from .config import Config
+from .config import CLAUDE_SEM_FERRAMENTAS, Config
 from .extract import host_of
 from .models import AREAS, CATEGORIAS, LinkHit, LinkNote, PageMeta
 
@@ -117,6 +117,7 @@ def _run_claude_cli(cfg: Config, prompt: str) -> str:
         "--output-format", "json",
         "--model", cfg.llm_model,
         "--append-system-prompt", SYSTEM_PROMPT,
+        *CLAUDE_SEM_FERRAMENTAS,
     ]
     try:
         proc = subprocess.run(

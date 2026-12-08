@@ -10,11 +10,37 @@
 
 name: discord-link-brain
 
+# Endurecimento comum aos três serviços. O processo lê páginas da internet e
+# passa o texto a um LLM, então parte da entrada é hostil por definição; isto
+# limita o que um processo comprometido consegue fazer dentro do container.
+#   read_only            a imagem não pode ser alterada em runtime. Só escrevem
+#                        os volumes (/vault, .state, ~/.claude, ~/.codex) e os
+#                        tmpfs abaixo, que somem quando o container para.
+#   cap_drop ALL         o processo já roda como usuário comum; sem capability
+#                        nenhuma, nem um binário setuid devolve privilégio.
+#   no-new-privileges    idem, pela via do execve.
+#   pids/mem             um laço descontrolado (ou uma página que faça o
+#                        enriquecimento explodir) derruba o container, não o
+#                        servidor. 1 GiB cobre o claude CLI com folga.
+x-endurecimento: &endurecimento
+  read_only: true
+  tmpfs:
+    - /tmp:size=256m,mode=1777
+    # $HOME em tmpfs: cache que CLI de LLM resolva criar fora do config dir
+    # não trava num FS somente-leitura. ~/.claude e ~/.codex são volumes por
+    # cima dele, então o login continua persistindo.
+    - /home/dlb:size=64m,uid=${DLB_UID:-1000},gid=${DLB_GID:-1000},mode=0755
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+  mem_limit: 1g
+
 services:
   # ------------------------------------------------------------------ prod --
   # Sobe uma vez e fica. O agendador dentro do container chama `dlb sync` na
   # hora marcada; o container reinicia sozinho se a máquina reiniciar.
   prod:
+    <<: *endurecimento
     profiles: ["prod"]
     build:
       context: .
@@ -40,11 +66,11 @@ services:
       # o valor do host vaza pro exec e falha com "binário não encontrado".
       CLAUDE_BIN: /usr/local/bin/claude
       CODEX_BIN: /usr/local/bin/codex
-      # Grade de 6 em 6 horas ancorada na meia-noite: 00:00, 06:00, 12:00, 18:00.
+      # Grade de 2 em 2 horas ancorada na meia-noite: 00:00, 02:00, 04:00…
       #
-      # `${VAR-6}` e não `${VAR:-6}`, e a diferença de um caractere é o que faz
+      # `${VAR-2}` e não `${VAR:-2}`, e a diferença de um caractere é o que faz
       # DLB_SYNC_AT existir: com `:-`, um `DLB_SYNC_EVERY_HOURS=` vazio no .env
-      # ainda chega aqui como 6, e a precedência do scheduler
+      # ainda chega aqui como 2, e a precedência do scheduler
       # (INTERVAL > EVERY_HOURS > AT) descarta o AT em silêncio — não havia como
       # usar horário fixo pelo perfil prod. Sem os dois-pontos, o padrão vale só
       # quando a chave está **ausente**, e esvaziá-la libera o AT.
@@ -86,6 +112,7 @@ services:
   # limitada é a feature inteira. Separados porque escrevem arquivos DISJUNTOS em
   # .state/: `responder-<canal>.json` é só dele.
   responder:
+    <<: *endurecimento
     profiles: ["prod"]
     container_name: dlb-responder
     image: discord-link-brain:prod
@@ -125,7 +152,11 @@ services:
         max-size: 10m
         max-file: "5"
 
+  # dev herda o mesmo endurecimento de propósito: o que quebrar com FS
+  # somente-leitura quebra aqui, no ensaio, e não no primeiro sync de produção.
+  # O código em /app é bind mount, então editar no host continua valendo.
   dev:
+    <<: *endurecimento
     profiles: ["dev"]
     build:
       context: .

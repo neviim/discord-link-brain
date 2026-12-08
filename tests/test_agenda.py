@@ -101,8 +101,8 @@ class TestOCompostoNaoSequestraOModo(unittest.TestCase):
         )
 
     def test_every_hours_usa_o_padrao_so_quando_a_chave_esta_ausente(self):
-        self.assertIn("DLB_SYNC_EVERY_HOURS: ${DLB_SYNC_EVERY_HOURS-6}", self.compose_yml())
-        self.assertNotIn("${DLB_SYNC_EVERY_HOURS:-6}", self.compose_yml())
+        self.assertIn("DLB_SYNC_EVERY_HOURS: ${DLB_SYNC_EVERY_HOURS-2}", self.compose_yml())
+        self.assertNotIn("${DLB_SYNC_EVERY_HOURS:-2}", self.compose_yml())
 
     def test_os_outros_dois_modos_nao_ganham_padrao_nenhum(self):
         """Se `DLB_SYNC_AT` ou `DLB_SYNC_INTERVAL` ganhassem valor por padrão, a
