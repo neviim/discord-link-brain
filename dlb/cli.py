@@ -245,6 +245,14 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
                 store.save(channel_id, state)
             continue
 
+        # Cursor de volta para antes do primeiro dia que falhou. Avançar até
+        # `ultimo_id` com um dia sem nota pulava esses links para sempre: ficam
+        # sem marca, mas o sync seguinte busca só depois do cursor. Foi o que
+        # aconteceria ao bater o limite semanal da assinatura — dias de link
+        # postado sumindo em silêncio. Os dias seguintes que deram certo voltam
+        # na próxima busca e saem pela marca e pelo dedup de 10_FONTES.
+        cursor_seguro = ultimo_id
+
         for day, day_hits in sorted(group_by_day(hits).items()):
             _log(f"  {day}: {len(day_hits)} link(s)")
             metas = _enrich_all(cfg, day_hits, cfg.enrich and not args.no_enrich)
@@ -255,6 +263,10 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
                 print(f"  {day}: ERRO na classificação: {exc}", file=sys.stderr)
                 journal.contar("erros")
                 exit_code = 1
+                if cursor_seguro == ultimo_id:
+                    primeira = min(int(h.message_id) for h in day_hits)
+                    cursor_seguro = str(primeira - 1)
+                    _log(f"  {day}: o cursor para antes deste dia — volta no próximo sync.")
                 continue
 
             preparar_moc()
@@ -277,7 +289,7 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
                 _preview(notes)
 
         if not args.dry_run:
-            state.last_message_id, state.channel_name = ultimo_id, label
+            state.last_message_id, state.channel_name = cursor_seguro, label
             store.save(channel_id, state)
 
     if not args.dry_run:

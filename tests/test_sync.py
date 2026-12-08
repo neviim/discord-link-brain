@@ -181,6 +181,46 @@ class TestOrdemDeEscritaEMarcacao(SyncCase):
         self.assertEqual(self.cliente.reacoes, [])
         self.assertEqual(self.notas(), [])
 
+    def test_falha_do_modelo_nao_avanca_o_cursor_alem_do_dia(self):
+        """Regressão: o cursor ia até a última mensagem mesmo com o dia sem nota,
+        e o link sem marca nunca mais era buscado (limite semanal do modelo)."""
+        from dlb.classify import ClassifyError
+
+        def explode(cfg, hits, metas):
+            raise ClassifyError("weekly limit")
+
+        cli.classify = explode
+        self.rodar([msg("100", "https://e.com/a"), msg("105", "https://e.com/b")])
+        self.assertEqual(self.cursor, "99")
+
+    def test_dia_que_falhou_volta_e_entra_quando_o_modelo_volta(self):
+        from dlb.classify import ClassifyError
+
+        dias = [
+            msg("100", "https://e.com/a", ts="2026-08-14T12:00:00.000000+00:00"),
+            msg("200", "https://e.com/b", ts="2026-08-15T12:00:00.000000+00:00"),
+        ]
+        bom = cli.classify
+
+        def falha_no_primeiro_dia(cfg, hits, metas):
+            if hits[0].url.endswith("/a"):
+                raise ClassifyError("weekly limit")
+            return bom(cfg, hits, metas)
+
+        cli.classify = falha_no_primeiro_dia
+        self.rodar(dias)
+        # O dia bom entrou e foi marcado; o ruim segura o cursor antes dele.
+        self.assertEqual(self.notas(), ["2026-08-15 Nota de b"])
+        self.assertEqual(self.cursor, "99")
+
+        # Próximo sync com o modelo de volta: só o dia que faltava vira nota.
+        cli.classify = bom
+        marcadas = [dias[0], msg("200", "https://e.com/b",
+                                 ts="2026-08-15T12:00:00.000000+00:00", reacoes=["✅"])]
+        self.assertEqual(self.rodar(marcadas), 0)
+        self.assertEqual(self.notas(), ["2026-08-14 Nota de a", "2026-08-15 Nota de b"])
+        self.assertEqual(self.cursor, "200")
+
     def test_falha_ao_reagir_nao_derruba_a_execucao(self):
         """A marca é sinal para humano; o cursor é quem garante idempotência."""
         self.assertEqual(
