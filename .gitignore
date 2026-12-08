@@ -15,3 +15,6 @@ htmlcov/
 bin/claude
 bin/claude.src
 bin/claude.tmp
+bin/codex
+bin/codex.src
+bin/codex.tmp

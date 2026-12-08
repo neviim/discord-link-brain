@@ -97,6 +97,31 @@ O `codex exec` é chamado com `--output-schema`, o que faz o modelo devolver JSO
 válido sem cerca — mas a validação em `sintese.py` continua, porque a fronteira do
 LLM é porteiro obrigatório neste projeto, não confiança.
 
+#### Codex no servidor (container)
+
+Três coisas precisam estar certas, e cada uma sozinha derruba a síntese e a busca:
+
+1. **Binário nativo em caminho fixo.** O `codex` instalado pelo npm é um script
+   Node, e o container não tem Node. O `bin/refresh-claude.sh` (cron a cada 30 min)
+   copia o ELF estático do pacote para `bin/codex`. No `.env` do servidor:
+   `CODEX_BIN=/opt/discord-link-brain/bin/codex`. Não use só `codex`: instalado
+   via nvm, ele não está no PATH do deploy por ssh nem do cron.
+2. **Login feito uma vez, no host.** O servidor não tem navegador, então use o
+   login por código de dispositivo:
+   ```bash
+   codex login --device-auth     # abre um código para digitar no navegador de outra máquina
+   codex login status            # deve dizer "Logged in using ChatGPT"
+   ```
+   O login fica em `~/.codex/auth.json`. Com conta ChatGPT, o token de acesso
+   expira, mas o refresh token renova sozinho a cada uso; só volta a pedir login
+   se a sessão for revogada (troca de senha, "sair de todos os dispositivos") ou se
+   o refresh token expirar por muito tempo sem uso. Com chave de API
+   (`printenv OPENAI_API_KEY | codex login --with-api-key`), não expira nunca.
+3. **`~/.codex` montado com escrita.** O compose monta essa pasta em
+   `/home/dlb/.codex` sem `:ro` justamente para o token renovado dentro do
+   container ser gravado de volta no host. Montar somente-leitura faz o login
+   "vencer" na primeira renovação.
+
 ### Enriquecimento
 
 | Variável | Padrão | O quê |

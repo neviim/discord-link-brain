@@ -53,9 +53,17 @@ class TestAgregados(DadosCase):
 
     def test_a_serie_tem_30_colunas_mesmo_sem_captura(self):
         """Buraco na série temporal mentiria sobre o ritmo, sugerindo que o dia não
-        existiu. Dia sem captura é uma coluna de valor zero."""
+        existiu. Dia sem captura é uma coluna de valor zero.
+
+        O dublê de nota tem data fixa (15/08/2026), e a janela conta a partir de
+        hoje: sem fixar o "hoje", a nota sai da janela 30 dias depois e o teste
+        passa a falhar sozinho — foi o que aconteceu."""
+        from datetime import date
+        from unittest import mock
+
         self.escrever("https://e.com/a", "A")
-        d = calcular(self.acervo())
+        with mock.patch.object(painel_dados, "_hoje", lambda tz="": date(2026, 8, 20)):
+            d = calcular(self.acervo())
         self.assertEqual(len(d["serie"]), painel_dados.JANELA_DIAS)
         self.assertEqual(sum(1 for x in d["serie"] if x["quantos"] == 0), 29)
 
