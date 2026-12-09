@@ -38,9 +38,14 @@ from pathlib import Path
 from . import env_io, journal
 from .config import Config
 from .corpus import LINKS_DIR
-from .models import TRIAGENS
+from .models import AREAS, CATEGORIAS, TRIAGENS
 
 MINHAS_NOTAS = "## Minhas notas"
+COMENTARIO_FRONTEIRA = (
+    "<!-- Daqui para baixo é seu. O pipeline nunca reescreve nada abaixo "
+    "desta linha, nem com --force. -->"
+)
+NOTAS_MAX_CHARS = 100_000
 
 # Comandos que o painel pode disparar. Lista branca curta e explícita: `sync` e
 # `backfill` alimentam o acervo, `sintese` e `temas` só leem. Fora daqui,
@@ -65,6 +70,31 @@ class Triagem:
     nota: str
     de: str
     para: str
+    caminho: Path
+
+
+@dataclass
+class Avaliacao:
+    nota: str
+    de: int | None
+    para: int | None
+    caminho: Path
+
+
+@dataclass
+class NotasPessoais:
+    nota: str
+    texto: str
+    caminho: Path
+
+
+@dataclass
+class Reclassificacao:
+    nota: str
+    categoria_de: str
+    categoria_para: str
+    area_de: str
+    area_para: str
     caminho: Path
 
 
@@ -140,6 +170,265 @@ def triar(cfg: Config, nome: str, para: str, hoje: str | None = None) -> Triagem
     temporario.write_text(cabeca + novo_meio + cauda, encoding="utf-8")
     os.replace(temporario, caminho)
     return Triagem(nota=nome, de=de, para=para, caminho=caminho)
+
+
+def avaliar(
+    cfg: Config, nome: str, valor: int | None, hoje: str | None = None
+) -> Avaliacao:
+    """Atualiza `nota` (1..5 ou vazia) de uma nota de link. Edição cirúrgica.
+
+    Mantém o resto do frontmatter e tudo abaixo de `## Minhas notas` byte a byte
+    intactos, atualizando apenas `nota:` e `atualizado:`.
+    """
+    if valor is not None:
+        if isinstance(valor, bool) or not isinstance(valor, int) or not (1 <= valor <= 5):
+            raise Recusado("a nota deve ser um inteiro de 1 a 5 (ou vazia para limpar).")
+
+    caminho = caminho_da_nota(cfg, nome)
+    texto = caminho.read_text(encoding="utf-8")
+    inicio, fim = _bloco_frontmatter(texto)
+    if inicio == -1:
+        raise Recusado("a nota não tem frontmatter — não sei onde escrever a avaliação.")
+
+    cabeca, meio, cauda = texto[:inicio], texto[inicio:fim], texto[fim:]
+    if MINHAS_NOTAS in meio:
+        raise Recusado("frontmatter estranho: a fronteira do pipeline está dentro dele.")
+
+    triagem_match = re.search(r"^triagem:[ \t]*.*\n", meio, re.M)
+    if triagem_match is None:
+        raise Recusado("a nota não tem a propriedade `triagem` — não é nota de link.")
+
+    achado_nota = re.search(r"^nota:[ \t]*(.*)$", meio, re.M)
+    if achado_nota is not None:
+        bruto = achado_nota.group(1).strip()
+        de = int(bruto) if re.fullmatch(r"[0-9]+", bruto) else None
+        if de == valor:
+            if valor is None:
+                raise Recusado(f"{nome} já está sem nota.")
+            raise Recusado(f"{nome} já está com nota {valor}.")
+        linha_nova = f"nota: {valor}" if valor is not None else "nota:"
+        novo_meio = meio[: achado_nota.start()] + linha_nova + meio[achado_nota.end() :]
+    else:
+        de = None
+        if valor is None:
+            raise Recusado(f"{nome} já está sem nota.")
+        novo_meio = (
+            meio[: triagem_match.end()]
+            + f"nota: {valor}\n"
+            + meio[triagem_match.end() :]
+        )
+
+    novo_meio = re.sub(
+        r"^atualizado:[ \t]*.*$",
+        f"atualizado: {hoje or date.today().isoformat()}",
+        novo_meio,
+        count=1,
+        flags=re.M,
+    )
+
+    temporario = caminho.with_suffix(".md.tmp")
+    temporario.write_text(cabeca + novo_meio + cauda, encoding="utf-8")
+    os.replace(temporario, caminho)
+    return Avaliacao(nota=nome, de=de, para=valor, caminho=caminho)
+
+
+def salvar_notas(
+    cfg: Config, nome: str, texto_notas: str, hoje: str | None = None
+) -> NotasPessoais:
+    """Grava o bloco humano abaixo de `## Minhas notas`, sem tocar no que o pipeline gerou.
+
+    Atualiza apenas `atualizado:` no frontmatter e o conteúdo abaixo da fronteira
+    `## Minhas notas` (preservando o comentário-fronteira quando existir).
+    """
+    if not isinstance(texto_notas, str):
+        raise Recusado("as notas pessoais devem ser texto.")
+    if len(texto_notas) > NOTAS_MAX_CHARS:
+        raise Recusado(f"as notas pessoais passam do limite de {NOTAS_MAX_CHARS} caracteres.")
+
+    caminho = caminho_da_nota(cfg, nome)
+    texto = caminho.read_text(encoding="utf-8")
+    inicio, fim = _bloco_frontmatter(texto)
+    if inicio == -1:
+        raise Recusado("a nota não tem frontmatter — não sei onde salvar as notas.")
+
+    cabeca, meio, cauda = texto[:inicio], texto[inicio:fim], texto[fim:]
+    if MINHAS_NOTAS in meio:
+        raise Recusado("frontmatter estranho: a fronteira do pipeline está dentro dele.")
+
+    if re.search(r"^triagem:[ \t]*.*$", meio, re.M) is None:
+        raise Recusado("a nota não tem a propriedade `triagem` — não é nota de link.")
+
+    limpo = texto_notas.replace("\r\n", "\n").strip()
+
+    novo_meio = re.sub(
+        r"^atualizado:[ \t]*.*$",
+        f"atualizado: {hoje or date.today().isoformat()}",
+        meio,
+        count=1,
+        flags=re.M,
+    )
+
+    m = re.search(r"^## Minhas notas[ \t]*$", cauda, re.M)
+    if m is not None:
+        resto = cauda[m.end() :]
+        m_coment = re.match(r"\s*(<!--\s*Daqui para baixo é seu\.[^>]*-->)", resto, re.S)
+        if m_coment is not None:
+            comentario = m_coment.group(1)
+            nova_cauda = (
+                cauda[: m.end()]
+                + "\n\n"
+                + comentario
+                + (f"\n\n{limpo}\n" if limpo else "\n")
+            )
+        else:
+            nova_cauda = cauda[: m.end()] + (f"\n\n{limpo}\n" if limpo else "\n")
+    else:
+        nova_cauda = (
+            cauda.rstrip()
+            + f"\n\n{MINHAS_NOTAS}\n\n{COMENTARIO_FRONTEIRA}"
+            + (f"\n\n{limpo}\n" if limpo else "\n")
+        )
+
+    temporario = caminho.with_suffix(".md.tmp")
+    temporario.write_text(cabeca + novo_meio + nova_cauda, encoding="utf-8")
+    os.replace(temporario, caminho)
+    return NotasPessoais(nota=nome, texto=limpo, caminho=caminho)
+
+
+def reclassificar(
+    cfg: Config,
+    nome: str,
+    categoria: str | None = None,
+    area: str | None = None,
+    hoje: str | None = None,
+) -> Reclassificacao:
+    """Atualiza `categoria:` e/ou tag `area/...` no frontmatter de uma nota de link.
+
+    Edição cirúrgica: altera apenas as linhas correspondentes e `atualizado:`,
+    preservando o restante do frontmatter e tudo abaixo de `## Minhas notas`
+    byte a byte intactos.
+    """
+    if categoria is None and area is None:
+        raise Recusado("informe categoria ou área para atualizar.")
+    if categoria is not None and (not isinstance(categoria, str) or categoria not in CATEGORIAS):
+        raise Recusado(f"categoria '{categoria}' não existe. Use: {', '.join(CATEGORIAS)}.")
+    if area is not None and (not isinstance(area, str) or area not in AREAS):
+        raise Recusado(f"área '{area}' não existe. Use: {', '.join(AREAS)}.")
+
+    caminho = caminho_da_nota(cfg, nome)
+    texto = caminho.read_text(encoding="utf-8")
+    inicio, fim = _bloco_frontmatter(texto)
+    if inicio == -1:
+        raise Recusado("a nota não tem frontmatter — não sei onde reclassificar.")
+
+    cabeca, meio, cauda = texto[:inicio], texto[inicio:fim], texto[fim:]
+    if MINHAS_NOTAS in meio:
+        raise Recusado("frontmatter estranho: a fronteira do pipeline está dentro dele.")
+
+    triagem_match = re.search(r"^triagem:[ \t]*.*\n", meio, re.M)
+    if triagem_match is None:
+        raise Recusado("a nota não tem a propriedade `triagem` — não é nota de link.")
+
+    cat_match = re.search(r"^categoria:[ \t]*(.*)$", meio, re.M)
+    categoria_de = cat_match.group(1).strip().strip("\"'") if cat_match is not None else ""
+
+    area_de = ""
+    area_linha_match = re.search(
+        r'^([ \t]*-[ \t]*)(["\']?)(area/[^"\'\s]+)\2([ \t]*)$', meio, re.M
+    )
+    if area_linha_match is not None:
+        area_de = area_linha_match.group(3)
+    else:
+        tags_inline_match = re.search(r"^tags:[ \t]*\[([^\]]*)\]", meio, re.M)
+        if tags_inline_match is not None:
+            area_in_match = re.search(r'area/[^\s,\]"\']+', tags_inline_match.group(1))
+            if area_in_match is not None:
+                area_de = area_in_match.group(0)
+
+    novo_meio = meio
+
+    if categoria is not None and categoria != categoria_de:
+        cat_atual = re.search(r"^categoria:[ \t]*(.*)$", novo_meio, re.M)
+        if cat_atual is not None:
+            novo_meio = (
+                novo_meio[: cat_atual.start()]
+                + f"categoria: {categoria}"
+                + novo_meio[cat_atual.end() :]
+            )
+        else:
+            tm = re.search(r"^triagem:[ \t]*.*\n", novo_meio, re.M)
+            assert tm is not None
+            novo_meio = (
+                novo_meio[: tm.end()]
+                + f"categoria: {categoria}\n"
+                + novo_meio[tm.end() :]
+            )
+
+    if area is not None and area != area_de:
+        m_linha = re.search(
+            r'^([ \t]*-[ \t]*)(["\']?)(area/[^"\'\s]+)\2([ \t]*)$', novo_meio, re.M
+        )
+        if m_linha is not None:
+            novo_meio = (
+                novo_meio[: m_linha.start(3)]
+                + area
+                + novo_meio[m_linha.end(3) :]
+            )
+        else:
+            m_inline = re.search(r"^tags:[ \t]*\[([^\]]*)\]", novo_meio, re.M)
+            if m_inline is not None:
+                conteudo_inline = m_inline.group(1)
+                m_area_in = re.search(r'area/[^\s,\]"\']+', conteudo_inline)
+                if m_area_in is not None:
+                    ini = m_inline.start(1) + m_area_in.start()
+                    fim_in = m_inline.start(1) + m_area_in.end()
+                    novo_meio = novo_meio[:ini] + area + novo_meio[fim_in:]
+                elif not conteudo_inline.strip():
+                    novo_meio = (
+                        novo_meio[: m_inline.start()]
+                        + f"tags:\n  - {area}"
+                        + novo_meio[m_inline.end() :]
+                    )
+                else:
+                    novo_meio = (
+                        novo_meio[: m_inline.end(1)]
+                        + f", {area}"
+                        + novo_meio[m_inline.end(1) :]
+                    )
+            else:
+                m_bloco = re.search(r"^tags:[ \t]*\n", novo_meio, re.M)
+                if m_bloco is not None:
+                    novo_meio = (
+                        novo_meio[: m_bloco.end()]
+                        + f"  - {area}\n"
+                        + novo_meio[m_bloco.end() :]
+                    )
+                else:
+                    sep = "" if (not novo_meio or novo_meio.endswith("\n")) else "\n"
+                    novo_meio = novo_meio + f"{sep}tags:\n  - {area}\n"
+
+    if novo_meio == meio:
+        raise Recusado(f"{nome} já está com essa classificação.")
+
+    novo_meio = re.sub(
+        r"^atualizado:[ \t]*.*$",
+        f"atualizado: {hoje or date.today().isoformat()}",
+        novo_meio,
+        count=1,
+        flags=re.M,
+    )
+
+    temporario = caminho.with_suffix(".md.tmp")
+    temporario.write_text(cabeca + novo_meio + cauda, encoding="utf-8")
+    os.replace(temporario, caminho)
+    return Reclassificacao(
+        nota=nome,
+        categoria_de=categoria_de,
+        categoria_para=categoria or categoria_de,
+        area_de=area_de,
+        area_para=area or area_de,
+        caminho=caminho,
+    )
 
 
 @dataclass

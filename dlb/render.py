@@ -115,6 +115,7 @@ _PAGINA = """<!doctype html>
 <header>
   <strong>dlb</strong>
   <nav>$menu</nav>
+  <a href="/app/" title="Abrir o Observatório interativo do acervo">Explorador</a>
   <span class=vault title="$vault">$vault_curto</span>
 </header>
 <main>

@@ -48,6 +48,7 @@ class LinkEntry:
     sem_pagina: list[str] = field(default_factory=list)     # só os candidatos
     nota: int | None = None
     fonte: str = ""               # nome da nota de 10_FONTES do dia
+    minhas_notas: str = ""        # abaixo de ## Minhas notas — nunca entra no LLM
 
     @property
     def nome(self) -> str:
@@ -97,8 +98,10 @@ def _ler_nota(path: Path) -> LinkEntry | None:
         return None
 
     # O corpo é lido só até `## Minhas notas`: o que você escreveu abaixo é seu,
-    # e não entra no prompt do LLM sem você pedir.
-    gerado = corpo.split("## Minhas notas", 1)[0]
+    # e não entra no prompt do LLM sem você pedir. Guardamos separado só para o
+    # painel exibir/editar sem jamais misturar com `gerado`.
+    partes = re.split(r"^## Minhas notas[ \t]*$", corpo, maxsplit=1, flags=re.M)
+    gerado = partes[0]
 
     entry = LinkEntry(
         path=path,
@@ -110,11 +113,21 @@ def _ler_nota(path: Path) -> LinkEntry | None:
         autor=str(meta.get("autor") or ""),
     )
 
+    if len(partes) == 2:
+        bruto_notas = re.sub(
+            r"^\s*<!--\s*Daqui para baixo é seu\.[^>]*-->\s*",
+            "",
+            partes[1],
+            count=1,
+            flags=re.S,
+        )
+        entry.minhas_notas = bruto_notas.strip()
+
     areas = [t for t in _lista(meta.get("tags")) if t.startswith("area/")]
     entry.area = areas[0] if areas else ""
 
     valor_nota = meta.get("nota")
-    if isinstance(valor_nota, int):
+    if isinstance(valor_nota, int) and not isinstance(valor_nota, bool):
         entry.nota = valor_nota
 
     # O título completo mora em `aliases` quando o nome do arquivo é versão

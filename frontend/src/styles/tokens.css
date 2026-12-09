@@ -1,0 +1,176 @@
+/* ==========================================================================
+   OBSIDIAN TELEMETRY · Design Tokens
+   Tema escuro dominante (Obsidian Observatory) + Modo Claro (Studio Paper)
+   Zero fontes genéricas de template; uso rigoroso de variáveis CSS.
+   ========================================================================== */
+
+:root {
+  /* Tipografia intencional: Display geométrico + Leitura técnica + Monospace tabular */
+  --font-display: "Space Grotesk", "Bahnschrift", "DIN Alternate", "Avenir Next", "Segoe UI Variable Display", sans-serif;
+  --font-body: "Plus Jakarta Sans", "IBM Plex Sans", "Ubuntu", "Cantarell", -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", "SFMono-Regular", ui-monospace, monospace;
+
+  /* Ritmo espacial */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Raios */
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+
+  /* Dimensões estruturais */
+  --topbar-h: 64px;
+  --sidebar-w: 286px;
+  --drawer-w: 500px;
+
+  /* Transições propositais */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --t-fast: 140ms;
+  --t-mid: 240ms;
+}
+
+/* MODO ESCURO · OBSIDIAN TELEMETRY (Default) */
+:root[data-theme="dark"] {
+  --bg-canvas: #070a10;
+  --bg-surface: #0d121c;
+  --bg-surface-2: #121927;
+  --bg-elevated: #172033;
+  --bg-glass: rgba(13, 18, 28, 0.82);
+
+  --border-subtle: rgba(148, 163, 184, 0.12);
+  --border-strong: rgba(148, 163, 184, 0.24);
+  --border-accent: rgba(34, 211, 238, 0.42);
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #9fb0c8;
+  --text-muted: #64748b;
+
+  /* Sinais semânticos */
+  --accent-primary: #22d3ee;
+  --accent-primary-soft: rgba(34, 211, 238, 0.12);
+  --accent-warm: #f59e0b;
+  --accent-warm-soft: rgba(245, 158, 11, 0.14);
+  --accent-emerald: #10b981;
+  --accent-emerald-soft: rgba(16, 185, 129, 0.14);
+  --accent-violet: #a78bfa;
+  --accent-violet-soft: rgba(167, 139, 250, 0.14);
+  --accent-rose: #f43f5e;
+  --accent-rose-soft: rgba(244, 63, 94, 0.14);
+  --accent-sky: #38bdf8;
+
+  /* Textura & sombras */
+  --grid-line: rgba(148, 163, 184, 0.04);
+  --glow-radial: radial-gradient(circle at 18% 0%, rgba(34, 211, 238, 0.11), transparent 46%),
+                 radial-gradient(circle at 86% 12%, rgba(245, 158, 11, 0.07), transparent 38%);
+  --shadow-card: 0 12px 32px -16px rgba(0, 0, 0, 0.72);
+  --shadow-drawer: -16px 0 48px rgba(0, 0, 0, 0.65);
+  --mark-bg: rgba(34, 211, 238, 0.24);
+  --mark-fg: #e0f9ff;
+}
+
+/* MODO CLARO · STUDIO PAPER */
+:root[data-theme="light"] {
+  --bg-canvas: #f3f2ec;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f8f7f2;
+  --bg-elevated: #eeece4;
+  --bg-glass: rgba(255, 255, 255, 0.88);
+
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --border-accent: rgba(2, 132, 199, 0.45);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  --accent-primary: #0284c7;
+  --accent-primary-soft: rgba(2, 132, 199, 0.10);
+  --accent-warm: #d97706;
+  --accent-warm-soft: rgba(217, 119, 6, 0.12);
+  --accent-emerald: #059669;
+  --accent-emerald-soft: rgba(5, 150, 105, 0.11);
+  --accent-violet: #7c3aed;
+  --accent-violet-soft: rgba(124, 58, 237, 0.11);
+  --accent-rose: #e11d48;
+  --accent-rose-soft: rgba(225, 29, 72, 0.10);
+  --accent-sky: #0369a1;
+
+  --grid-line: rgba(15, 23, 42, 0.035);
+  --glow-radial: radial-gradient(circle at 18% 0%, rgba(2, 132, 199, 0.07), transparent 45%),
+                 radial-gradient(circle at 86% 12%, rgba(217, 119, 6, 0.05), transparent 36%);
+  --shadow-card: 0 10px 26px -14px rgba(15, 23, 42, 0.14);
+  --shadow-drawer: -12px 0 36px rgba(15, 23, 42, 0.16);
+  --mark-bg: rgba(2, 132, 199, 0.18);
+  --mark-fg: #0c4a6e;
+}
+
+/* Reset & Acessibilidade Base */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: var(--accent-primary);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.hidden {
+  display: none !important;
+}
+
+mark {
+  background: var(--mark-bg);
+  color: var(--mark-fg);
+  border-radius: 3px;
+  padding: 0 2px;
+}

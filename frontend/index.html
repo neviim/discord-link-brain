@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LinkBrain · Observatório do Acervo</title>
+  <meta name="description" content="Observatório interativo para localizar, pesquisar, categorizar e explorar ao longo do tempo o acervo do discord-link-brain." />
+  <link rel="stylesheet" href="./src/styles/tokens.css" />
+  <link rel="stylesheet" href="./src/styles/layout.css" />
+  <link rel="stylesheet" href="./src/styles/components.css" />
+</head>
+<body>
+  <div class="ambient-grid" aria-hidden="true"></div>
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <div class="app-shell" id="app-shell">
+    <!-- TOPBAR DE COMANDO -->
+    <header class="topbar" role="banner">
+      <div class="topbar-brand">
+        <button class="icon-btn mobile-only" id="btn-sidebar-toggle" type="button" aria-label="Abrir menu de filtros" title="Filtros">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+        <div class="brand-mark" aria-hidden="true">
+          <span class="brand-pulse"></span>
+        </div>
+        <div class="brand-copy">
+          <span class="brand-title">LINKBRAIN</span>
+          <span class="brand-sub" aria-label="OBSERVATÓRIO"><span aria-hidden="true">O</span><span aria-hidden="true">B</span><span aria-hidden="true">S</span><span aria-hidden="true">E</span><span aria-hidden="true">R</span><span aria-hidden="true">V</span><span aria-hidden="true">A</span><span aria-hidden="true">T</span><span aria-hidden="true">Ó</span><span aria-hidden="true">R</span><span aria-hidden="true">I</span><span aria-hidden="true">O</span></span>
+        </div>
+      </div>
+
+      <!-- OMNIBOX CENTRAL -->
+      <div class="omnibox-wrap" role="search">
+        <label class="sr-only" for="omnibox-input">Pesquisar acervo por texto ou operadores</label>
+        <span class="omnibox-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </span>
+        <input
+          id="omnibox-input"
+          class="omnibox-input"
+          type="search"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Buscar por título, resumo, conceito ou use cat:video area:ia triagem:inbox dom:github.com..."
+        />
+        <button id="omnibox-clear" class="omnibox-clear hidden" type="button" aria-label="Limpar busca" title="Limpar busca">×</button>
+        <button id="btn-syntax-help" class="kbd-hint" type="button" title="Operadores de busca e atalhos (?)">/</button>
+        <div id="omnibox-dropdown" class="omnibox-dropdown hidden" role="listbox" aria-label="Sugestões de busca"></div>
+      </div>
+
+      <!-- AÇÕES GLOBAIS -->
+      <div class="topbar-actions">
+        <div class="pipeline-dropdown">
+          <button id="btn-source-pill" class="status-pill" type="button" aria-haspopup="dialog" aria-expanded="false" title="Fonte de dados atual e saúde do pipeline">
+            <span class="status-dot"></span>
+            <span id="source-label">Conectando…</span>
+          </button>
+          <div id="pipeline-popover" class="pipeline-popover hidden" role="dialog" aria-label="Saúde do pipeline"></div>
+        </div>
+
+        <div class="export-dropdown">
+          <button id="btn-export-menu" class="action-btn" type="button" aria-haspopup="menu" aria-expanded="false" title="Exportar recorte filtrado">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span class="hide-sm">Exportar</span>
+          </button>
+          <div id="export-menu" class="popover-menu hidden" role="menu">
+            <button type="button" data-export="md" role="menuitem">Markdown (.md) · Obsidian</button>
+            <button type="button" data-export="csv" role="menuitem">Planilha (.csv)</button>
+            <button type="button" data-export="json" role="menuitem">Dados estruturados (.json)</button>
+          </div>
+        </div>
+
+        <button id="btn-theme" class="icon-btn" type="button" aria-label="Alternar tema claro/escuro" title="Alternar tema">
+          <svg id="theme-icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg id="theme-icon-moon" class="hidden" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+
+        <a href="/" class="icon-btn" id="btn-classic-panel" title="Abrir Painel Operacional Clássico">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+        </a>
+      </div>
+    </header>
+
+    <!-- LAYOUT PRINCIPAL -->
+    <div class="workspace">
+      <!-- SIDEBAR DE NAVEGAÇÃO E FACETAS -->
+      <aside class="sidebar" id="sidebar" aria-label="Navegação e filtros do acervo">
+        <div class="sidebar-scroll">
+          <!-- MODOS DE EXPLORAÇÃO -->
+          <section class="rail-section">
+            <div class="rail-heading">Modos de Exploração</div>
+            <nav class="mode-nav" id="mode-nav" aria-label="Visões">
+              <button type="button" class="mode-btn active" data-view="explorer">
+                <span class="mode-ico" aria-hidden="true">◈</span>
+                <span class="mode-label">Acervo Geral</span>
+                <span class="mode-count" id="nav-count-all">0</span>
+              </button>
+              <button type="button" class="mode-btn" data-view="categories">
+                <span class="mode-ico" aria-hidden="true">◫</span>
+                <span class="mode-label">Por Categoria</span>
+                <span class="mode-count" id="nav-count-cats">0</span>
+              </button>
+              <button type="button" class="mode-btn" data-view="timeline">
+                <span class="mode-ico" aria-hidden="true">◷</span>
+                <span class="mode-label">Linha do Tempo</span>
+                <span class="mode-count" id="nav-count-days">0d</span>
+              </button>
+              <button type="button" class="mode-btn" data-view="concepts">
+                <span class="mode-ico" aria-hidden="true">✦</span>
+                <span class="mode-label">Mapa de Conceitos</span>
+                <span class="mode-count" id="nav-count-concepts">0</span>
+              </button>
+              <button type="button" class="mode-btn" data-view="assistant">
+                <span class="mode-ico" aria-hidden="true">⌘</span>
+                <span class="mode-label">Consulta IA</span>
+                <span class="mode-tag">NLP</span>
+              </button>
+              <button type="button" class="mode-btn" data-view="triage">
+                <span class="mode-ico" aria-hidden="true">⚡</span>
+                <span class="mode-label">Ritual de Triagem</span>
+                <span class="mode-count" id="nav-count-triage">0</span>
+              </button>
+              <button type="button" class="mode-btn" data-view="rediscover">
+                <span class="mode-ico" aria-hidden="true">⟲</span>
+                <span class="mode-label">Redescobrir</span>
+                <span class="mode-count" id="nav-count-rediscover">30d+</span>
+              </button>
+            </nav>
+          </section>
+
+          <!-- ATALHOS INTELIGENTES -->
+          <section class="rail-section">
+            <div class="rail-heading">Atalhos Rápidos</div>
+            <div class="smart-views" id="smart-views">
+              <button type="button" class="smart-chip" data-smart="inbox">
+                <span>Inbox p/ triar</span>
+                <strong id="smart-count-inbox">0</strong>
+              </button>
+              <button type="button" class="smart-chip" data-smart="aplicado">
+                <span>Aplicados (Ouro)</span>
+                <strong id="smart-count-aplicado">0</strong>
+              </button>
+              <button type="button" class="smart-chip" data-smart="recent7">
+                <span>Últimos 7 dias</span>
+                <strong id="smart-count-recent7">0</strong>
+              </button>
+              <button type="button" class="smart-chip" data-smart="toprated">
+                <span>Nota 4–5 ★</span>
+                <strong id="smart-count-toprated">0</strong>
+              </button>
+              <button type="button" class="smart-chip" data-smart="candidates">
+                <span>Conceitos sem wiki</span>
+                <strong id="smart-count-candidates">0</strong>
+              </button>
+            </div>
+          </section>
+
+          <!-- BUSCAS FAVORITAS -->
+          <section class="rail-section">
+            <div class="rail-heading-row">
+              <span class="rail-heading">Buscas Favoritas</span>
+              <button type="button" class="micro-reset" id="btn-open-save-search">+ salvar</button>
+            </div>
+            <form id="save-search-form" class="save-search-form hidden">
+              <label class="sr-only" for="save-search-name">Nome da busca favorita</label>
+              <input
+                type="text"
+                id="save-search-name"
+                class="save-search-input"
+                placeholder="Ex.: Vídeos IA p/ aplicar…"
+                maxlength="60"
+                autocomplete="off"
+              />
+              <div class="save-search-actions">
+                <button type="submit" class="save-search-submit">Salvar</button>
+                <button type="button" class="micro-reset" id="btn-cancel-save-search">Cancelar</button>
+              </div>
+            </form>
+            <div class="saved-searches-list" id="saved-searches-list"></div>
+          </section>
+
+          <!-- HUB DE CATEGORIAS -->
+          <section class="rail-section">
+            <div class="rail-heading-row">
+              <span class="rail-heading">Categorias</span>
+              <button type="button" class="micro-reset hidden" id="reset-categories">limpar</button>
+            </div>
+            <div class="facet-list" id="facet-categories"></div>
+          </section>
+
+          <!-- TRIAGEM -->
+          <section class="rail-section">
+            <div class="rail-heading-row">
+              <span class="rail-heading">Triagem</span>
+              <button type="button" class="micro-reset hidden" id="reset-triagem">limpar</button>
+            </div>
+            <div class="pill-grid" id="facet-triagem"></div>
+          </section>
+
+          <!-- ÁREAS -->
+          <section class="rail-section">
+            <div class="rail-heading-row">
+              <span class="rail-heading">Áreas do Vault</span>
+              <button type="button" class="micro-reset hidden" id="reset-areas">limpar</button>
+            </div>
+            <div class="pill-grid" id="facet-areas"></div>
+          </section>
+
+          <!-- PRINCIPAIS DOMÍNIOS -->
+          <section class="rail-section">
+            <div class="rail-heading-row">
+              <span class="rail-heading">Principais Fontes</span>
+              <button type="button" class="micro-reset hidden" id="reset-domain">limpar</button>
+            </div>
+            <div class="domain-list" id="facet-domains"></div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- CONTEÚDO PRINCIPAL -->
+      <main class="stage" id="main-stage" tabindex="-1">
+        <!-- BANNER DE MODO DEMO / CONEXÃO -->
+        <div id="mode-banner" class="mode-banner hidden" role="status">
+          <div class="mode-banner-text">
+            <strong>Modo Demonstração Ativo</strong> — <span id="mode-banner-reason">Exibindo acervo de exemplo para exploração.</span>
+          </div>
+          <div class="mode-banner-actions">
+            <button id="btn-retry-live" type="button" class="banner-btn">Tentar conectar ao Vault</button>
+            <button id="btn-toggle-demo" type="button" class="banner-btn secondary hidden">Voltar aos dados reais</button>
+          </div>
+        </div>
+
+        <!-- PAINEL DE TELEMETRIA E RADAR TEMPORAL -->
+        <section class="telemetry-deck" id="telemetry-deck" aria-label="Resumo e radar temporal">
+          <div class="kpi-strip" id="kpi-strip">
+            <article class="kpi-card hero">
+              <span class="kpi-label">NO RECORTE</span>
+              <div class="kpi-value-row">
+                <strong class="kpi-num" id="kpi-filtered">0</strong>
+                <span class="kpi-sub" id="kpi-total-of">de 0 links</span>
+              </div>
+              <progress class="ratio-meter" id="kpi-ratio-bar" value="100" max="100" aria-label="Proporção do acervo filtrado"></progress>
+            </article>
+            <article class="kpi-card">
+              <span class="kpi-label">FILA INBOX</span>
+              <strong class="kpi-num warm" id="kpi-inbox">0</strong>
+              <span class="kpi-sub" id="kpi-triados">0% triado</span>
+            </article>
+            <article class="kpi-card">
+              <span class="kpi-label">APLICADOS</span>
+              <strong class="kpi-num emerald" id="kpi-aplicado">0</strong>
+              <span class="kpi-sub" id="kpi-lidos">0 lidos</span>
+            </article>
+            <article class="kpi-card">
+              <span class="kpi-label">DOMÍNIOS</span>
+              <strong class="kpi-num" id="kpi-domains">0</strong>
+              <span class="kpi-sub" id="kpi-concepts">0 conceitos</span>
+            </article>
+          </div>
+
+          <div class="temporal-panel">
+            <div class="temporal-header">
+              <div>
+                <span class="temporal-eyebrow">RADAR TEMPORAL · CLIQUE PARA FILTRAR</span>
+                <h2 class="temporal-title" id="temporal-summary">Atividade cadastrada ao longo do tempo</h2>
+              </div>
+              <div class="temporal-controls">
+                <div class="segmented" id="time-preset-group" role="group" aria-label="Janela de tempo">
+                  <button type="button" class="seg-btn active" data-range="all">Tudo</button>
+                  <button type="button" class="seg-btn" data-range="7">7d</button>
+                  <button type="button" class="seg-btn" data-range="30">30d</button>
+                  <button type="button" class="seg-btn" data-range="90">90d</button>
+                  <button type="button" class="seg-btn" data-range="365">1a</button>
+                </div>
+                <button type="button" class="icon-btn compact" id="btn-toggle-telemetry" title="Expandir/recolher radar temporal" aria-expanded="true">▾</button>
+              </div>
+            </div>
+            <div class="temporal-body" id="temporal-body">
+              <div class="chart-slot" id="temporal-chart"></div>
+              <div class="date-range-inline">
+                <label class="date-field">
+                  <span>De</span>
+                  <input type="date" id="date-from" />
+                </label>
+                <label class="date-field">
+                  <span>Até</span>
+                  <input type="date" id="date-to" />
+                </label>
+                <button type="button" class="micro-reset hidden" id="reset-dates">limpar datas</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- BARRA DE FILTROS ATIVOS + CONTROLES DE EXIBIÇÃO -->
+        <section class="toolbar" aria-label="Controles de exibição e filtros ativos">
+          <div class="active-filters" id="active-filters">
+            <span class="filters-empty">Mostrando todo o acervo cadastrado · clique em qualquer categoria, data ou conceito para refinar</span>
+          </div>
+
+          <div class="toolbar-right">
+            <div class="segmented" id="layout-switch" role="group" aria-label="Formato de exibição">
+              <button type="button" class="seg-btn active" data-layout="grid" title="Grade de Cards">Grade</button>
+              <button type="button" class="seg-btn" data-layout="table" title="Tabela Densa">Tabela</button>
+            </div>
+
+            <label class="sort-wrap">
+              <span class="sr-only">Ordenar resultados</span>
+              <select id="sort-select" class="sort-select">
+                <option value="recent">Mais recentes</option>
+                <option value="oldest">Mais antigos</option>
+                <option value="rating">Maior nota ★</option>
+                <option value="title">Título (A → Z)</option>
+                <option value="domain">Domínio (A → Z)</option>
+              </select>
+            </label>
+
+            <button type="button" class="action-btn ghost hidden" id="btn-toolbar-save-search">+ Salvar busca</button>
+            <button type="button" class="action-btn ghost hidden" id="btn-clear-all">Limpar filtros</button>
+          </div>
+        </section>
+
+        <!-- PALCO PRINCIPAL DAS VISÕES -->
+        <section id="view-root" class="view-root" aria-live="polite"></section>
+      </main>
+    </div>
+  </div>
+
+  <!-- DRAWER LATERAL DE INSPEÇÃO E TRIAGEM -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="inspector-drawer" class="inspector-drawer" aria-label="Detalhes do registro" aria-hidden="true">
+    <div id="inspector-content" class="inspector-content"></div>
+  </aside>
+
+  <!-- MODAL DE SINTAXE E ATALHOS -->
+  <div id="help-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="help-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="help-modal-title">Operadores de Pesquisa &amp; Atalhos</h3>
+        <button type="button" class="icon-btn" id="btn-close-help" aria-label="Fechar">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-intro">Combine texto livre com filtros precisos direto na barra de busca para encontrar qualquer link cadastrado em segundos.</p>
+        <div class="help-grid">
+          <div>
+            <h4>Operadores na Omnibox</h4>
+            <ul class="help-list">
+              <li><code>cat:video</code> <span>Filtra por categoria (artigo, ferramenta, repositorio…)</span></li>
+              <li><code>area:ia</code> <span>Filtra por área do vault (ia, buzz, pkm, gestao)</span></li>
+              <li><code>triagem:inbox</code> <span>Estado: inbox, lido, aplicado ou descartado</span></li>
+              <li><code>dom:github.com</code> <span>Filtra pelo domínio de origem</span></li>
+              <li><code>conceito:nostr</code> <span>Links ligados a um conceito específico</span></li>
+              <li><code>de:2026-08-01</code> <span>A partir desta data (ou <code>ate:2026-08-31</code>)</span></li>
+              <li><code>nota:4</code> <span>Avaliação mínima (1 a 5 estrelas)</span></li>
+            </ul>
+          </div>
+          <div>
+            <h4>Atalhos de Teclado</h4>
+            <ul class="help-list">
+              <li><kbd>/</kbd> ou <kbd>Ctrl+K</kbd> <span>Focar a barra de pesquisa</span></li>
+              <li><kbd>J</kbd> / <kbd>K</kbd> <span>Navegar para próximo / anterior registro</span></li>
+              <li><kbd>Enter</kbd> <span>Abrir painel de detalhes do item focado</span></li>
+              <li><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <span>Triar (inbox / lido / aplicado / descartado) no inspetor ou Ritual de Triagem</span></li>
+              <li><kbd>S</kbd> / <kbd>Z</kbd> <span>No Ritual de Triagem: pular item / voltar ao anterior</span></li>
+              <li><kbd>Ctrl+Enter</kbd> <span>Salvar <code>## Minhas notas</code> no inspetor</span></li>
+              <li><kbd>Esc</kbd> <span>Fechar inspetor ou modal</span></li>
+              <li><kbd>?</kbd> <span>Abrir este guia rápido</span></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BARRA FLUTUANTE DE SELEÇÃO EM LOTE -->
+  <div id="batch-bar" class="batch-bar hidden" role="region" aria-label="Ações em lote">
+    <span class="batch-count" id="batch-count">0 selecionado(s)</span>
+    <div class="batch-actions">
+      <button type="button" class="action-btn" data-batch-triar="lido">Marcar Lido</button>
+      <button type="button" class="action-btn" data-batch-triar="aplicado">Marcar Aplicado</button>
+      <button type="button" class="action-btn" data-batch-triar="descartado">Descartar</button>
+      <button type="button" class="action-btn ghost" data-batch-export="md">Exportar .md</button>
+      <button type="button" class="action-btn ghost" id="btn-batch-select-visible">Selecionar visíveis</button>
+      <button type="button" class="icon-btn compact" id="btn-batch-clear" aria-label="Limpar seleção" title="Limpar seleção">×</button>
+    </div>
+  </div>
+
+  <!-- TOAST DE FEEDBACK -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

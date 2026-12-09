@@ -1,0 +1,14 @@
+{
+  "name": "discord-link-brain-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Observatório interativo para localizar, pesquisar, categorizar e explorar ao longo do tempo o acervo do discord-link-brain.",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

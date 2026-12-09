@@ -26,8 +26,10 @@ import subprocess
 import tempfile
 import textwrap
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
+from . import frontmatter
 from .config import CLAUDE_SEM_FERRAMENTAS, Config
 from .corpus import LinkEntry
 
@@ -403,3 +405,209 @@ def gerar_mes(cfg: Config, mes: str, blocos: dict[str, str]) -> Sintese:
         raise SinteseError(f"{mes}: nenhuma síntese semanal para consolidar")
     bruto = _despachar(cfg, build_prompt_mes(mes, blocos), SYSTEM_PROMPT_MES)
     return _validar(_parse_objeto(bruto), 0)
+
+
+# ------------------------------------------------------------ leitura no vault
+
+_MENSAL_RE = re.compile(r"^Mensal (\d{4}-\d{2})$")
+_SEMANAL_RE = re.compile(r"^Semanal (\d{4}-W\d{2})$")
+_SEMANAL_PARTES_RE = re.compile(r"^(\d{4})-W(\d{2})$")
+_CERCA_N_RE = re.compile(r"<!--\s*dlb:sintese\b[^>]*?\bn=(\d+)\b[^>]*-->")
+_COMENTARIO_HTML_RE = re.compile(r"<!--.*?-->", re.S)
+_WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+_SECAO_H3_RE = re.compile(r"^###[ \t]+(.+?)[ \t]*$", re.M)
+_SUBTEMA_NEGRITO_RE = re.compile(r"^\*\*(.+?)\*\*[ \t]*$", re.M)
+_BULLET_LINK_RE = re.compile(r"^- \[\[[^\]]+\]\](?:\s*[—–-]\s*.*)?$")
+_SO_WIKILINKS_RE = re.compile(r"^(?:\[\[[^\]]+\]\](?:\s*[·,]\s*|\s+)*)+$")
+
+
+def _extrair_wikilinks(texto: str) -> list[str]:
+    """Todos os `[[destino]]` do bloco, na ordem e sem duplicatas."""
+    vistos: set[str] = set()
+    saida: list[str] = []
+    for bruto in _WIKILINK_RE.findall(texto):
+        nome = bruto.split("|", 1)[0].strip()
+        if nome and nome not in vistos:
+            vistos.add(nome)
+            saida.append(nome)
+    return saida
+
+
+def _limpar_texto_tema(bloco: str) -> str:
+    linhas = [
+        linha for linha in bloco.splitlines()
+        if not _BULLET_LINK_RE.match(linha.strip())
+    ]
+    texto = "\n".join(linhas).strip()
+    return re.sub(r"\n{3,}", "\n\n", texto)
+
+
+def _parse_conexoes(bloco: str) -> list[dict]:
+    itens_brutos: list[list[str]] = []
+    em_item = False
+    for linha in bloco.splitlines():
+        if linha.lstrip().startswith("- "):
+            itens_brutos.append([linha.lstrip()[2:].strip()])
+            em_item = True
+        elif not linha.strip():
+            em_item = False
+        elif em_item:
+            itens_brutos[-1].append(linha.strip())
+
+    conexoes: list[dict] = []
+    for linhas in itens_brutos:
+        bloco_item = "\n".join(linhas)
+        links = _extrair_wikilinks(bloco_item)
+        partes_texto = [linhas[0]] if linhas[0] else []
+        for cont in linhas[1:]:
+            if not _SO_WIKILINKS_RE.match(cont):
+                partes_texto.append(cont)
+        texto = " ".join(p for p in partes_texto if p).strip()
+        if texto or links:
+            conexoes.append({"texto": texto, "links": links})
+    return conexoes
+
+
+def _parse_perguntas(bloco: str) -> list[str]:
+    perguntas: list[str] = []
+    for linha in bloco.splitlines():
+        limpa = linha.strip()
+        if not limpa.startswith("- "):
+            continue
+        p = re.sub(r"\s*#acao/revisar\b\s*$", "", limpa[2:]).strip()
+        if p:
+            perguntas.append(p)
+    return perguntas
+
+
+def _parse_corpo_sintese(corpo: str) -> tuple[int | None, str, list[dict], list[dict], list[str]]:
+    """Extrai `(n_itens, panorama, temas, conexoes, perguntas)` antes de `## Minhas notas`."""
+    antes_notas = re.split(r"^## Minhas notas[ \t]*$", corpo, maxsplit=1, flags=re.M)[0]
+    m_n = _CERCA_N_RE.search(antes_notas)
+    n_itens = int(m_n.group(1)) if m_n else None
+
+    limpo = _COMENTARIO_HTML_RE.sub("", antes_notas)
+    secoes = list(_SECAO_H3_RE.finditer(limpo))
+
+    bruto_panorama = limpo[: secoes[0].start()] if secoes else limpo
+    bruto_panorama = re.sub(r"^#[ \t]+.*$", "", bruto_panorama, flags=re.M)
+    panorama = re.sub(r"\n{3,}", "\n\n", bruto_panorama.strip())
+
+    temas: list[dict] = []
+    conexoes: list[dict] = []
+    perguntas: list[str] = []
+
+    for i, m in enumerate(secoes):
+        titulo_secao = m.group(1).strip()
+        fim = secoes[i + 1].start() if i + 1 < len(secoes) else len(limpo)
+        bloco = limpo[m.end() : fim].strip()
+        chave = titulo_secao.casefold()
+
+        if chave in {"conexões", "conexoes"}:
+            conexoes.extend(_parse_conexoes(bloco))
+        elif chave == "perguntas em aberto":
+            perguntas.extend(_parse_perguntas(bloco))
+        elif chave == "temas":
+            sub_matches = list(_SUBTEMA_NEGRITO_RE.finditer(bloco))
+            if sub_matches:
+                for j, sm in enumerate(sub_matches):
+                    nome_tema = sm.group(1).strip()
+                    fim_sub = sub_matches[j + 1].start() if j + 1 < len(sub_matches) else len(bloco)
+                    conteudo = bloco[sm.end() : fim_sub].strip()
+                    temas.append(
+                        {
+                            "nome": nome_tema,
+                            "texto": _limpar_texto_tema(conteudo),
+                            "links": _extrair_wikilinks(conteudo),
+                        }
+                    )
+            else:
+                texto_tema = _limpar_texto_tema(bloco)
+                links = _extrair_wikilinks(bloco)
+                if texto_tema or links:
+                    temas.append({"nome": titulo_secao, "texto": texto_tema, "links": links})
+        else:
+            temas.append(
+                {
+                    "nome": titulo_secao,
+                    "texto": _limpar_texto_tema(bloco),
+                    "links": _extrair_wikilinks(bloco),
+                }
+            )
+
+    return n_itens, panorama, temas, conexoes, perguntas
+
+
+def ler_sinteses(vault_root: Path) -> dict:
+    """Lê sínteses mensais e semanais já gravadas em `40_DIARIO/`.
+
+    Retorna `{"mensais": [...], "semanais": [...]}` ordenados por rótulo
+    decrescente. Nunca lê nada abaixo de `## Minhas notas`.
+    """
+    diario_dir = Path(vault_root) / "40_DIARIO"
+    if not diario_dir.is_dir():
+        return {"mensais": [], "semanais": []}
+
+    mensais: list[dict] = []
+    semanais: list[dict] = []
+
+    for path in sorted(diario_dir.glob("*.md")):
+        m_mes = _MENSAL_RE.match(path.stem)
+        m_sem = _SEMANAL_RE.match(path.stem)
+        if not m_mes and not m_sem:
+            continue
+
+        try:
+            texto = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        meta, corpo = frontmatter.split(texto)
+        n_itens, panorama, temas, conexoes, perguntas = _parse_corpo_sintese(corpo)
+
+        if m_mes:
+            mensais.append(
+                {
+                    "tipo": "mensal",
+                    "rotulo": m_mes.group(1),
+                    "nome": path.stem,
+                    "status": str(meta.get("status") or ""),
+                    "atualizado": str(meta.get("atualizado") or ""),
+                    "n_itens": n_itens,
+                    "panorama": panorama,
+                    "temas": temas,
+                    "conexoes": conexoes,
+                    "perguntas": perguntas,
+                }
+            )
+        else:
+            rotulo = m_sem.group(1)
+            mp = _SEMANAL_PARTES_RE.match(rotulo)
+            mes, mes_fim = "", ""
+            if mp:
+                try:
+                    ano, sem = int(mp.group(1)), int(mp.group(2))
+                    mes = date.fromisocalendar(ano, sem, 1).strftime("%Y-%m")
+                    mes_fim = date.fromisocalendar(ano, sem, 7).strftime("%Y-%m")
+                except ValueError:
+                    mes, mes_fim = "", ""
+            semanais.append(
+                {
+                    "tipo": "semanal",
+                    "rotulo": rotulo,
+                    "nome": path.stem,
+                    "mes": mes,
+                    "mes_fim": mes_fim,
+                    "status": str(meta.get("status") or ""),
+                    "atualizado": str(meta.get("atualizado") or ""),
+                    "n_itens": n_itens,
+                    "panorama": panorama,
+                    "temas": temas,
+                    "conexoes": conexoes,
+                    "perguntas": perguntas,
+                }
+            )
+
+    mensais.sort(key=lambda x: x["rotulo"], reverse=True)
+    semanais.sort(key=lambda x: x["rotulo"], reverse=True)
+    return {"mensais": mensais, "semanais": semanais}

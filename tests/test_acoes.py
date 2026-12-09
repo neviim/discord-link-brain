@@ -284,5 +284,260 @@ class TestPropostas(unittest.TestCase):
         self.assertEqual(len(acoes.propostas("x", "", usados)), 5)
 
 
+class TestAvaliar(AcoesCase):
+    def test_o_arquivo_sai_identico_fora_da_linha_da_nota(self):
+        """Avaliar é escrita cirúrgica: só `nota:` e `atualizado:` podem mudar."""
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+
+        texto = caminho.read_text(encoding="utf-8")
+        texto = texto.replace(
+            "## Minhas notas\n",
+            "## Minhas notas\n\nTexto humano preservado.\n",
+        ).replace("relacionado:\n", 'relacionado:\n  - "[[Nota Manual]]"\n')
+        caminho.write_text(texto, encoding="utf-8")
+        antes = caminho.read_text(encoding="utf-8").splitlines(keepends=True)
+
+        resultado = acoes.avaliar(self.cfg, nome, 4, hoje="2026-09-01")
+        self.assertEqual((resultado.de, resultado.para), (None, 4))
+
+        depois = caminho.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.assertEqual(len(antes), len(depois))
+        diferentes = [
+            (a.strip(), b.strip()) for a, b in zip(antes, depois) if a != b
+        ]
+        self.assertEqual(
+            diferentes,
+            [
+                ("atualizado: 2026-08-15", "atualizado: 2026-09-01"),
+                ("nota:", "nota: 4"),
+            ],
+        )
+
+        from dlb.corpus import ler_links
+
+        (entrada,) = ler_links(self.root)
+        self.assertEqual(entrada.nota, 4)
+
+    def test_insere_nota_logo_apos_triagem_quando_ausente(self):
+        """Notas antigas sem `nota:` recebem a propriedade logo após `triagem:`."""
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+
+        original = caminho.read_text(encoding="utf-8")
+        sem_nota = original.replace("nota:\n", "", 1)
+        self.assertNotIn("\nnota:", sem_nota)
+        caminho.write_text(sem_nota, encoding="utf-8")
+
+        resultado = acoes.avaliar(self.cfg, nome, 5, hoje="2026-09-02")
+        self.assertEqual((resultado.de, resultado.para), (None, 5))
+
+        linhas = caminho.read_text(encoding="utf-8").splitlines()
+        idx_triagem = linhas.index("triagem: inbox")
+        self.assertEqual(linhas[idx_triagem + 1], "nota: 5")
+        self.assertIn("atualizado: 2026-09-02", linhas)
+
+    def test_limpa_avaliacao_com_none(self):
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+
+        acoes.avaliar(self.cfg, nome, 3, hoje="2026-09-01")
+        resultado = acoes.avaliar(self.cfg, nome, None, hoje="2026-09-02")
+        self.assertEqual((resultado.de, resultado.para), (3, None))
+        self.assertIn("\nnota:\n", caminho.read_text(encoding="utf-8"))
+
+        from dlb.corpus import ler_links
+
+        (entrada,) = ler_links(self.root)
+        self.assertIsNone(entrada.nota)
+
+    def test_recusa_valor_fora_da_faixa_bool_mesmo_valor_e_fuga(self):
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+        antes = caminho.read_bytes()
+
+        for invalido in (0, 6, -1, True, False):
+            with self.subTest(invalido=invalido):
+                with self.assertRaises(acoes.Recusado):
+                    acoes.avaliar(self.cfg, nome, invalido)  # type: ignore[arg-type]
+        self.assertEqual(caminho.read_bytes(), antes)
+
+        # Limpar quando já está sem nota é recusado sem reescrever.
+        with self.assertRaises(acoes.Recusado):
+            acoes.avaliar(self.cfg, nome, None)
+        self.assertEqual(caminho.read_bytes(), antes)
+
+        # Regravar o mesmo valor já presente é recusado sem reescrever.
+        acoes.avaliar(self.cfg, nome, 4, hoje="2026-09-01")
+        com_quatro = caminho.read_bytes()
+        with self.assertRaises(acoes.Recusado):
+            acoes.avaliar(self.cfg, nome, 4, hoje="2026-09-02")
+        self.assertEqual(caminho.read_bytes(), com_quatro)
+
+        # Path traversal continua bloqueado.
+        for tentativa in ("../../.ssh/id_rsa", "..", "sub/nota", "a\\b", " nota", ""):
+            with self.subTest(tentativa=tentativa):
+                with self.assertRaises(acoes.Recusado):
+                    acoes.avaliar(self.cfg, tentativa, 3)
+
+
+class TestSalvarNotas(AcoesCase):
+    def test_salva_preservando_fronteira_frontmatter_e_miolo_gerado(self):
+        """Apenas `atualizado:` e o bloco abaixo de `## Minhas notas` podem mudar."""
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+
+        texto = caminho.read_text(encoding="utf-8").replace(
+            "relacionado:\n", 'relacionado:\n  - "[[Relacao Manual]]"\n'
+        )
+        caminho.write_text(texto, encoding="utf-8")
+        topo_antes = texto.split(acoes.MINHAS_NOTAS, 1)[0].splitlines(keepends=True)
+
+        conteudo = "Minha leitura pessoal.\n\n- [ ] aplicar no projeto"
+        resultado = acoes.salvar_notas(self.cfg, nome, conteudo, hoje="2026-09-03")
+        self.assertEqual(resultado.nota, nome)
+        self.assertEqual(resultado.texto, conteudo)
+
+        depois = caminho.read_text(encoding="utf-8")
+        topo_depois_str, cauda_depois = depois.split(acoes.MINHAS_NOTAS, 1)
+        topo_depois = topo_depois_str.splitlines(keepends=True)
+
+        self.assertEqual(len(topo_antes), len(topo_depois))
+        diferentes = [
+            (a.strip(), b.strip())
+            for a, b in zip(topo_antes, topo_depois)
+            if a != b
+        ]
+        self.assertEqual(
+            diferentes,
+            [("atualizado: 2026-08-15", "atualizado: 2026-09-03")],
+        )
+        self.assertIn(acoes.COMENTARIO_FRONTEIRA, cauda_depois)
+        self.assertIn("Minha leitura pessoal.", cauda_depois)
+        self.assertIn("- [ ] aplicar no projeto", cauda_depois)
+
+    def test_cria_secao_minhas_notas_quando_ausente(self):
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+
+        sem_secao = caminho.read_text(encoding="utf-8").split(acoes.MINHAS_NOTAS, 1)[0]
+        caminho.write_text(sem_secao, encoding="utf-8")
+
+        resultado = acoes.salvar_notas(self.cfg, nome, "Nota inicial.", hoje="2026-09-04")
+        self.assertEqual(resultado.texto, "Nota inicial.")
+
+        depois = caminho.read_text(encoding="utf-8")
+        self.assertIn(acoes.MINHAS_NOTAS, depois)
+        self.assertIn(acoes.COMENTARIO_FRONTEIRA, depois)
+        self.assertIn("Nota inicial.", depois)
+        self.assertIn("atualizado: 2026-09-04", depois)
+
+    def test_limpar_notas_mantem_fronteira(self):
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+
+        acoes.salvar_notas(self.cfg, nome, "Rascunho temporário.", hoje="2026-09-04")
+        resultado = acoes.salvar_notas(self.cfg, nome, "", hoje="2026-09-05")
+        self.assertEqual(resultado.texto, "")
+
+        depois = caminho.read_text(encoding="utf-8")
+        self.assertNotIn("Rascunho temporário.", depois)
+        self.assertIn(acoes.MINHAS_NOTAS, depois)
+        self.assertIn(acoes.COMENTARIO_FRONTEIRA, depois)
+
+    def test_corpus_rele_minhas_notas_sem_vazar_para_resumo_ou_porque_importa(self):
+        nome = self.escrever_nota()
+        texto_humano = (
+            "> Citação minha que não é resumo\n\n"
+            "## Por que importa\n\n"
+            "Anotação minha que não deve substituir o miolo gerado."
+        )
+        acoes.salvar_notas(self.cfg, nome, texto_humano, hoje="2026-09-06")
+
+        from dlb.corpus import ler_links
+
+        (entrada,) = ler_links(self.root)
+        self.assertEqual(entrada.minhas_notas, texto_humano)
+        self.assertEqual(entrada.resumo, "Um resumo curto.")
+        self.assertEqual(entrada.porque_importa, "Muda como penso relays.")
+        self.assertNotIn("Citação minha", entrada.resumo)
+        self.assertNotIn("Anotação minha", entrada.porque_importa)
+
+    def test_recusa_texto_maior_que_cem_mil_caracteres(self):
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+        antes = caminho.read_bytes()
+
+        with self.assertRaises(acoes.Recusado) as caixa:
+            acoes.salvar_notas(self.cfg, nome, "x" * (acoes.NOTAS_MAX_CHARS + 1))
+        self.assertIn("100000", str(caixa.exception))
+        self.assertEqual(caminho.read_bytes(), antes)
+
+
+class TestReclassificar(AcoesCase):
+    def test_reclassifica_categoria_e_area_cirurgicamente(self):
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+        texto = caminho.read_text(encoding="utf-8") + "\nMinha anotação pessoal.\n"
+        caminho.write_text(texto, encoding="utf-8")
+        antes = texto.splitlines(keepends=True)
+
+        res = acoes.reclassificar(
+            self.cfg, nome, categoria="ferramenta", area="area/pkm", hoje="2026-09-10"
+        )
+        self.assertEqual(res.categoria_para, "ferramenta")
+        self.assertEqual(res.area_para, "area/pkm")
+
+        depois = caminho.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.assertEqual(len(antes), len(depois))
+        diferentes = [(a.strip(), b.strip()) for a, b in zip(antes, depois) if a != b]
+        self.assertEqual(
+            diferentes,
+            [
+                ("atualizado: 2026-08-15", "atualizado: 2026-09-10"),
+                ("categoria: artigo", "categoria: ferramenta"),
+                ("- area/ia", "- area/pkm"),
+            ],
+        )
+
+        from dlb.corpus import ler_links
+
+        (entrada,) = ler_links(self.root)
+        self.assertEqual(entrada.categoria, "ferramenta")
+        self.assertEqual(entrada.area, "area/pkm")
+
+    def test_reclassifica_area_quando_tags_inline_ou_vazio(self):
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+
+        # tags inline
+        texto = caminho.read_text(encoding="utf-8").replace("tags:\n  - area/ia\n", "tags: [area/ia]\n")
+        caminho.write_text(texto, encoding="utf-8")
+        acoes.reclassificar(self.cfg, nome, area="area/buzz", hoje="2026-09-11")
+        self.assertIn("tags: [area/buzz]\n", caminho.read_text(encoding="utf-8"))
+
+        # tags vazio
+        texto2 = caminho.read_text(encoding="utf-8").replace("tags: [area/buzz]\n", "tags: []\n")
+        caminho.write_text(texto2, encoding="utf-8")
+        acoes.reclassificar(self.cfg, nome, area="area/gestao", hoje="2026-09-12")
+        self.assertIn("tags:\n  - area/gestao\n", caminho.read_text(encoding="utf-8"))
+
+    def test_recusa_reclassificacao_invalida_ou_sem_mudanca(self):
+        nome = self.escrever_nota()
+        caminho = self.root / "50_LINKS" / f"{nome}.md"
+        antes = caminho.read_bytes()
+
+        with self.assertRaises(acoes.Recusado):
+            acoes.reclassificar(self.cfg, nome)
+        with self.assertRaises(acoes.Recusado):
+            acoes.reclassificar(self.cfg, nome, categoria="inexistente")
+        with self.assertRaises(acoes.Recusado):
+            acoes.reclassificar(self.cfg, nome, area="area/desconhecida")
+        with self.assertRaises(acoes.Recusado):
+            acoes.reclassificar(self.cfg, nome, categoria="artigo", area="area/ia")
+
+        self.assertEqual(caminho.read_bytes(), antes)
+
+
 if __name__ == "__main__":
     unittest.main()

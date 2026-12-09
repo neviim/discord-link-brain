@@ -25,29 +25,66 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import secrets
 import signal
 import socket
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import acoes, agenda, chat as chat_mod, compose, env_io, gestor, journal, painel_dados, painel_schema, svg
+from . import (
+    acoes,
+    agenda,
+    chat as chat_mod,
+    compose,
+    env_io,
+    gestor,
+    journal,
+    painel_dados,
+    painel_schema,
+    ressurgir as ressurgir_mod,
+    sintese as sintese_mod,
+    svg,
+    temas as temas_mod,
+)
 from .acervo import Acervo, filtrar, resumo
 from .config import Config, ConfigError
-from .models import TRIAGENS
+from .models import AREAS, CATEGORIAS, TRIAGENS
 from .render import Raw, escapar, juntar, lista, pagina, substituir, tabela
 
 ESTATICOS = Path(__file__).parent / "static"
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 # Só estes nomes são servidos de `static/`. Lista branca em vez de sanear o
 # caminho: `..%2f` e amigos são um jogo que não se ganha por filtro.
 ARQUIVOS_ESTATICOS = {
     "painel.css": "text/css; charset=utf-8",
     "painel.js": "application/javascript; charset=utf-8",
+}
+
+# Mesma regra de lista branca para o explorador interativo em `frontend/`.
+ARQUIVOS_FRONTEND = {
+    "index.html": "text/html; charset=utf-8",
+    "src/styles/tokens.css": "text/css; charset=utf-8",
+    "src/styles/layout.css": "text/css; charset=utf-8",
+    "src/styles/components.css": "text/css; charset=utf-8",
+    "src/data/taxonomy.js": "application/javascript; charset=utf-8",
+    "src/data/demoData.js": "application/javascript; charset=utf-8",
+    "src/state/api.js": "application/javascript; charset=utf-8",
+    "src/state/searchEngine.js": "application/javascript; charset=utf-8",
+    "src/state/store.js": "application/javascript; charset=utf-8",
+    "src/state/urlPresets.js": "application/javascript; charset=utf-8",
+    "src/components/charts.js": "application/javascript; charset=utf-8",
+    "src/components/views.js": "application/javascript; charset=utf-8",
+    "src/components/inspector.js": "application/javascript; charset=utf-8",
+    "src/components/exporters.js": "application/javascript; charset=utf-8",
+    "src/components/triageAndRediscover.js": "application/javascript; charset=utf-8",
+    "src/components/omniboxAndStatus.js": "application/javascript; charset=utf-8",
+    "src/main.js": "application/javascript; charset=utf-8",
 }
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
@@ -1665,12 +1702,21 @@ class Handler(BaseHTTPRequestHandler):
         if not self._autorizado():
             self._json({"erro": "não autenticado"}, True, codigo=401)
             return
+        rotas_api = {
+            "/api/acervo/triar",
+            "/api/acervo/avaliar",
+            "/api/acervo/notas",
+            "/api/acervo/reclassificar",
+            "/api/acervo/lote",
+            "/api/executar",
+        }
         if rota not in {
             "/config/salvar",
             "/config/aplicar",
             "/config/desfazer",
             "/acervo/triar",
             "/executar",
+            *rotas_api,
         }:
             self._metodo_nao_permitido()
             return
@@ -1682,11 +1728,36 @@ class Handler(BaseHTTPRequestHandler):
         if not self._origem_confiavel():
             self._json(self._diagnostico_de_origem(), True, codigo=403)
             return
-        campos = {k: v[0] if v else "" for k, v in parse_qs(corpo, keep_blank_values=True).items()}
-        if not secrets.compare_digest(campos.get("csrf", ""), self.estado.csrf):
+        content_type = (self.headers.get("Content-Type") or "").lower()
+        bruto_json: dict | None = None
+        form_qs: dict[str, list[str]] | None = None
+        if rota in rotas_api and "application/json" in content_type:
+            try:
+                bruto = json.loads(corpo or "{}")
+            except json.JSONDecodeError:
+                self._json({"ok": False, "erro": "JSON inválido"}, True, codigo=400)
+                return
+            if not isinstance(bruto, dict):
+                self._json({"ok": False, "erro": "JSON deve ser objeto"}, True, codigo=400)
+                return
+            bruto_json = bruto
+            campos = {str(k): v for k, v in bruto.items()}
+        else:
+            form_qs = parse_qs(corpo, keep_blank_values=True)
+            campos = {k: v[0] if v else "" for k, v in form_qs.items()}
+        csrf_campo = campos.get("csrf")
+        csrf_recebido = (
+            csrf_campo
+            if isinstance(csrf_campo, str) and csrf_campo
+            else (self.headers.get("X-CSRF-Token") or "")
+        )
+        if not secrets.compare_digest(csrf_recebido, self.estado.csrf):
             self._json({"erro": "token de formulário inválido — recarregue a página"}, True, codigo=403)
             return
         campos.pop("csrf", None)
+        if rota in rotas_api:
+            self._api_acervo_mutacao(rota, campos, bruto_json, form_qs)
+            return
         try:
             if rota == "/config/salvar":
                 self._salvar(campos)
@@ -1993,6 +2064,35 @@ class Handler(BaseHTTPRequestHandler):
                 self._chat(consulta, corpo, html=False)
             elif rota == "/api/acervo":
                 self._api_acervo(consulta, corpo)
+            elif rota == "/api/meta":
+                self._json(
+                    {
+                        "csrf": self.estado.csrf,
+                        "vault": str(self.estado.cfg.vault_path),
+                        "vault_nome": Path(self.estado.cfg.vault_path).name,
+                        "categorias": list(CATEGORIAS),
+                        "areas": list(AREAS),
+                        "triagens": list(TRIAGENS),
+                        "exige_token": self.estado.exige_token,
+                    },
+                    corpo,
+                )
+            elif rota == "/api/temas":
+                self._api_temas(consulta, corpo)
+            elif rota == "/api/ressurgir":
+                self._api_ressurgir(consulta, corpo)
+            elif rota == "/api/sinteses":
+                self._json(sintese_mod.ler_sinteses(self.estado.cfg.vault_path), corpo)
+            elif rota == "/app":
+                if alvo.path == "/app":
+                    self.send_response(302)
+                    self.send_header("Location", "/app/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._frontend("index.html", corpo)
+            elif rota.startswith("/app/"):
+                self._frontend(rota[len("/app/"):], corpo)
             elif rota.startswith("/static/"):
                 self._estatico(rota[len("/static/"):], corpo)
             else:
@@ -2127,6 +2227,161 @@ class Handler(BaseHTTPRequestHandler):
             saida=resultado.saida,
         )
 
+    @staticmethod
+    def _serializar_link(e) -> dict:
+        return {
+            "nome": e.nome,
+            "url": e.url,
+            "titulo": e.titulo,
+            "dia": e.dia,
+            "semana": e.semana,
+            "dominio": e.dominio,
+            "categoria": e.categoria,
+            "area": e.area,
+            "triagem": e.triagem,
+            "nota": e.nota,
+            "resumo": e.resumo,
+            "porque_importa": e.porque_importa,
+            "autor": e.autor,
+            "fonte": e.fonte,
+            "conceitos": e.conceitos,
+            "sem_pagina": e.sem_pagina,
+            "minhas_notas": e.minhas_notas,
+        }
+
+    def _api_acervo_mutacao(
+        self,
+        rota: str,
+        campos: dict,
+        bruto_json: dict | None,
+        form_qs: dict[str, list[str]] | None = None,
+    ) -> None:
+        """Executa mutações JSON/form da API já autenticadas e com CSRF validado."""
+        def _texto(chave: str) -> str:
+            valor = campos.get(chave)
+            if valor is None:
+                return ""
+            return valor if isinstance(valor, str) else str(valor)
+
+        try:
+            if rota == "/api/acervo/triar":
+                res = acoes.triar(
+                    self.estado.cfg, _texto("nota"), _texto("para")
+                )
+                payload = {"ok": True, "nota": res.nota, "de": res.de, "para": res.para}
+            elif rota == "/api/acervo/avaliar":
+                if bruto_json is not None:
+                    valor_bruto = bruto_json.get("valor")
+                else:
+                    valor_bruto = campos.get("valor", "")
+                valor = _parse_valor_avaliacao(valor_bruto)
+                res = acoes.avaliar(self.estado.cfg, _texto("nota"), valor)
+                payload = {"ok": True, "nota": res.nota, "de": res.de, "para": res.para}
+            elif rota == "/api/acervo/notas":
+                if bruto_json is not None:
+                    texto_bruto = bruto_json.get("texto", "")
+                    texto_notas = "" if texto_bruto is None else texto_bruto
+                else:
+                    texto_notas = _texto("texto")
+                res = acoes.salvar_notas(
+                    self.estado.cfg, _texto("nota"), texto_notas
+                )
+                payload = {"ok": True, "nota": res.nota, "texto": res.texto}
+            elif rota == "/api/acervo/reclassificar":
+                nota_bruta = bruto_json.get("nota") if bruto_json is not None else campos.get("nota", "")
+                if nota_bruta is None:
+                    nota = ""
+                elif isinstance(nota_bruta, str):
+                    nota = nota_bruta
+                else:
+                    raise acoes.Recusado("nome de nota inválido.")
+
+                cat_bruta = bruto_json.get("categoria") if bruto_json is not None else campos.get("categoria")
+                if cat_bruta is None:
+                    categoria = None
+                elif isinstance(cat_bruta, str):
+                    categoria = cat_bruta.strip() or None
+                else:
+                    raise acoes.Recusado("categoria inválida.")
+
+                area_bruta = bruto_json.get("area") if bruto_json is not None else campos.get("area")
+                if area_bruta is None:
+                    area = None
+                elif isinstance(area_bruta, str):
+                    area = area_bruta.strip() or None
+                else:
+                    raise acoes.Recusado("área inválida.")
+
+                res = acoes.reclassificar(
+                    self.estado.cfg, nota, categoria=categoria, area=area
+                )
+                payload = {
+                    "ok": True,
+                    "nota": res.nota,
+                    "categoria": res.categoria_para,
+                    "area": res.area_para,
+                }
+            elif rota == "/api/acervo/lote":
+                if bruto_json is not None:
+                    notas = bruto_json.get("notas")
+                    para = bruto_json.get("para")
+                else:
+                    notas = form_qs.get("notas") if form_qs else None
+                    para = campos.get("para", "")
+
+                if not isinstance(notas, list) or len(notas) == 0:
+                    raise acoes.Recusado("informe ao menos uma nota em 'notas'.")
+                if len(notas) > 200:
+                    raise acoes.Recusado("o limite do lote é de 200 notas por vez.")
+                if any(not isinstance(n, str) for n in notas):
+                    raise acoes.Recusado("todos os itens de 'notas' devem ser texto.")
+                if not isinstance(para, str) or para not in TRIAGENS:
+                    raise acoes.Recusado(
+                        f"triagem '{para}' não existe. Use: {', '.join(TRIAGENS)}."
+                    )
+
+                atualizadas: list[str] = []
+                ignoradas: list[dict] = []
+                for n in notas:
+                    try:
+                        acoes.triar(self.estado.cfg, n, para)
+                        atualizadas.append(n)
+                    except acoes.Recusado as exc:
+                        ignoradas.append({"nota": n, "motivo": str(exc)})
+                payload = {
+                    "ok": True,
+                    "para": para,
+                    "atualizadas": atualizadas,
+                    "ignoradas": ignoradas,
+                }
+            else:
+                cmd_bruto = (
+                    bruto_json.get("comando")
+                    if bruto_json is not None
+                    else campos.get("comando", "")
+                )
+                comando = cmd_bruto.strip() if isinstance(cmd_bruto, str) else ""
+                if comando not in acoes.COMANDOS:
+                    raise acoes.Recusado(
+                        f"comando '{comando}' não é permitido pelo painel."
+                    )
+                res = acoes.rodar(self.estado.cfg, comando)
+                payload = {
+                    "ok": res.ok,
+                    "comando": res.comando,
+                    "codigo": res.codigo,
+                    "recusado": res.recusado,
+                    "saida": res.saida,
+                }
+        except acoes.Recusado as exc:
+            self._json({"ok": False, "erro": str(exc)}, True, codigo=400)
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.log_message("erro em %s: %s: %s", rota, type(exc).__name__, exc)
+            self._json({"ok": False, "erro": f"{type(exc).__name__}: {exc}"}, True, codigo=500)
+            return
+        self._json(payload, True, codigo=200)
+
     def _api_acervo(self, consulta: dict, corpo: bool) -> None:
         def um(nome: str) -> str:
             return (consulta.get(nome) or [""])[0].strip()
@@ -2146,24 +2401,75 @@ class Handler(BaseHTTPRequestHandler):
                 "total": len(entradas),
                 "no_filtro": len(achados),
                 "resumo": resumo(entradas),
-                "links": [
-                    {
-                        "nome": e.nome,
-                        "url": e.url,
-                        "titulo": e.titulo,
-                        "dia": e.dia,
-                        "semana": e.semana,
-                        "dominio": e.dominio,
-                        "categoria": e.categoria,
-                        "area": e.area,
-                        "triagem": e.triagem,
-                        "nota": e.nota,
-                        "resumo": e.resumo,
-                        "conceitos": e.conceitos,
-                        "sem_pagina": e.sem_pagina,
-                    }
-                    for e in recortado
-                ],
+                "links": [self._serializar_link(e) for e in recortado],
+            },
+            corpo,
+        )
+
+    def _api_ressurgir(self, consulta: dict, corpo: bool) -> None:
+        """Prévia somente-leitura de links antigos para redescobrir no painel.
+
+        Lê `.state/ressurgir.json` apenas para respeitar a carência do que já foi
+        postado — nunca grava o histórico e nunca posta no Discord.
+        """
+        cfg = self.estado.cfg
+        dias = _inteiro_faixa(consulta, "dias", cfg.ressurgir_dias, 1, 3650)
+        n = _inteiro_faixa(consulta, "n", cfg.ressurgir_n, 1, 12)
+        seed_param = (consulta.get("seed") or [""])[0].strip()
+        semente = seed_param or str(cfg.vault_path)
+        semente_exibida = seed_param
+
+        hoje = painel_dados._hoje(cfg.timezone).isoformat()
+        hoje_data = date.fromisoformat(hoje)
+        entradas = self.estado.links()
+        candidatos = ressurgir_mod.elegiveis(entradas, hoje, dias)
+        historico = ressurgir_mod.Historico.carregar(Path(cfg.state_dir))
+        escolhidos = ressurgir_mod.escolher(candidatos, historico, hoje, n, semente)
+
+        itens = []
+        for e in escolhidos:
+            item = self._serializar_link(e)
+            try:
+                item["idade_dias"] = (hoje_data - date.fromisoformat(e.dia)).days
+            except ValueError:
+                item["idade_dias"] = 0
+            itens.append(item)
+
+        self._json(
+            {
+                "hoje": hoje,
+                "dias": dias,
+                "seed": semente_exibida,
+                "elegiveis": len(candidatos),
+                "itens": itens,
+            },
+            corpo,
+        )
+
+    def _api_temas(self, consulta: dict, corpo: bool) -> None:
+        limiar = max(1, _inteiro(consulta, "limiar", 3) or 3)
+        entradas = self.estado.links()
+        rel = temas_mod.levantar(self.estado.cfg.vault_path, entradas, limiar=limiar)
+
+        def serializar(t) -> dict:
+            return {
+                "nome": t.nome,
+                "total": t.total,
+                "dias": t.dias,
+                "primeiro": t.primeiro,
+                "ultimo": t.ultimo,
+                "tem_pagina": t.tem_pagina,
+                "variantes": sorted(t.variantes),
+                "links": [e.nome for e in t.links],
+            }
+
+        self._json(
+            {
+                "limiar": rel.limiar,
+                "maduros": [serializar(t) for t in rel.maduros],
+                "chegando": [serializar(t) for t in rel.chegando],
+                "resto": rel.resto,
+                "descartados": [{"nome": n, "total": c} for n, c in rel.descartados],
             },
             corpo,
         )
@@ -2194,7 +2500,7 @@ class Handler(BaseHTTPRequestHandler):
         # caminho fácil de um XSS virar exfiltração.
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; form-action 'self'",
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'",
         )
         for chave, valor in (extras or {}).items():
             self.send_header(chave, valor)
@@ -2216,12 +2522,55 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._responder(200, (ESTATICOS / nome).read_bytes(), tipo, corpo)
 
+    def _frontend(self, nome: str, corpo: bool) -> None:
+        tipo = ARQUIVOS_FRONTEND.get(nome)
+        if tipo is None:
+            self._json({"erro": "arquivo inexistente", "arquivo": nome}, corpo, codigo=404)
+            return
+        caminho = FRONTEND_DIR / nome
+        if not caminho.is_file():
+            self._json({"erro": "frontend indisponível", "arquivo": nome}, corpo, codigo=404)
+            return
+        self._responder(200, caminho.read_bytes(), tipo, corpo)
+
 
 def _inteiro(consulta: dict, nome: str, padrao: int) -> int:
     try:
         return max(0, int((consulta.get(nome) or [""])[0]))
     except (TypeError, ValueError):
         return padrao
+
+
+def _inteiro_faixa(
+    consulta: dict, nome: str, padrao: int, minimo: int, maximo: int
+) -> int:
+    bruto = (consulta.get(nome) or [""])[0].strip()
+    if not bruto:
+        valor = padrao
+    else:
+        try:
+            valor = int(bruto)
+        except (TypeError, ValueError):
+            valor = padrao
+    return max(minimo, min(maximo, valor))
+
+
+def _parse_valor_avaliacao(valor_bruto):
+    """Normaliza o campo `valor` de `/api/acervo/avaliar`, preservando recusa a `bool`."""
+    if valor_bruto is None:
+        return None
+    if isinstance(valor_bruto, bool):
+        return valor_bruto
+    if isinstance(valor_bruto, int):
+        return valor_bruto
+    if isinstance(valor_bruto, str):
+        limpo = valor_bruto.strip()
+        if not limpo:
+            return None
+        if re.fullmatch(r"-?[0-9]+", limpo):
+            return int(limpo)
+        raise acoes.Recusado("a nota deve ser um inteiro de 1 a 5 (ou vazia para limpar).")
+    return valor_bruto
 
 
 # ------------------------------------------------------------------- servidor
