@@ -3,11 +3,13 @@
 #
 # Origem : ZimaCube (192.168.15.10):/DATA/AppData/obsidian/config/ObsidianVault/homelabvault
 #          (até 08/12/2026: ghost-04 192.168.15.17:~/Documents/Obsidian/vault)
-# Destino: /media/neviim/Daw&Samplers/__Obsidian-2026_OFICIAL/Backup-Producao-DLB/vault
+# Destino: /media/neviim/Daw&Samplers/__Obsidian-2026_OFICIAL/Backup-Producao-DLB-ZimaOS/vault
+#          (desde 08/12/2026; a pasta antiga Backup-Producao-DLB ficou com o índice
+#          NTFS corrompido — Input/output error — e não é mais usada)
 #
 # - Espelho fiel (rsync --delete): o destino fica idêntico à produção.
 # - Nada se perde de vez: arquivo apagado ou alterado na produção tem a versão
-#   anterior guardada em Backup-Producao-DLB/_versoes/<data-hora>/ e essas
+#   anterior guardada em Backup-Producao-DLB-ZimaOS/_versoes/<data-hora>/ e essas
 #   pastas são removidas depois de DLB_BKP_RETENCAO_DIAS dias.
 # - Só grava se o disco de destino estiver montado (o HD é removível; sem isso
 #   o rsync encheria o disco do sistema em /media).
@@ -26,7 +28,7 @@ USUARIO="${DLB_BKP_USER:-neviim}"
 CHAVE="${DLB_BKP_CHAVE:-$HOME/.ssh/id_ed25519_dev}"
 ORIGEM="${DLB_BKP_ORIGEM:-/DATA/AppData/obsidian/config/ObsidianVault/homelabvault}"   # absoluto, ou relativo ao $HOME remoto
 MOUNT="${DLB_BKP_MOUNT:-/media/neviim/Daw&Samplers}"
-BASE="${DLB_BKP_DESTINO:-$MOUNT/__Obsidian-2026_OFICIAL/Backup-Producao-DLB}"
+BASE="${DLB_BKP_DESTINO:-$MOUNT/__Obsidian-2026_OFICIAL/Backup-Producao-DLB-ZimaOS}"
 RETENCAO_DIAS="${DLB_BKP_RETENCAO_DIAS:-30}"
 LOG="${DLB_BKP_LOG:-$HOME/.local/state/dlb-backup/backup-vault.log}"
 

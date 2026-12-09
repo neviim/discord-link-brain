@@ -16,6 +16,8 @@ removidos; o backup da virada está lá em `~/backups/dlb-migracao-zimaos-202612
 | Logins do Claude e do Codex | `/DATA/AppData/discord-link-brain-login/{claude,codex}` |
 | Binários | `bin/claude` e `bin/codex` dentro do projeto |
 | Containers ativos (`prod`) | `dlb-prod` (agendador), `dlb-responder` (`?buscar`) e `dlb-painel` (Painel + Observatório `:8765`) |
+| Síntese semanal | Ligada desde 09/12/2026 (`DLB_SINTESE=1`, segunda-feira, backend Codex); backup do `.env` anterior em `/DATA/AppData/dlb-backups/env-20261209.bak` |
+| Backup do vault | Cron nesta máquina de desenvolvimento, 6/6h: `cron/backup-vault-producao.sh` → HD `Daw&Samplers`, pasta `__Obsidian-2026_OFICIAL/Backup-Producao-DLB-ZimaOS` |
 | Observatório web | `http://192.168.15.10:8765/app/` (protegido por `PAINEL_TOKEN`) |
 | Deploy | `./deploy/producao.py` (orquestrador em 7 módulos) ou `./deploy/deploy.sh` |
 
