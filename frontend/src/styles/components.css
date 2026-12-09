@@ -3577,5 +3577,58 @@ progress.cat-meter::-moz-progress-bar {
   color: var(--text-muted);
 }
 
+/* ==========================================================================
+   SELO DE VERSÃO DE BUILD & CONTROLES DE ESCOPO/LIMITE DA CONSTELAÇÃO
+   ========================================================================== */
+.build-version-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.sidebar-build-footer {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.sidebar-build-label {
+  letter-spacing: 0.12em;
+  opacity: 0.75;
+}
+
+.sidebar-build-value {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.constellation-shown-pill {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
 
 

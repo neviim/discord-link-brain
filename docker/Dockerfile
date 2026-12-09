@@ -59,11 +59,18 @@ CMD ["doctor"]
 # ------------------------------------------------------------------ prod ---
 FROM base AS prod
 
-ENV DLB_MODE=prod
+ARG DLB_BUILD_COMMIT=dev
+ARG DLB_BUILD_DATE=""
+
+ENV DLB_MODE=prod \
+    DLB_BUILD_COMMIT=${DLB_BUILD_COMMIT} \
+    DLB_BUILD_DATE=${DLB_BUILD_DATE}
 
 COPY --chown=${UID}:${GID} dlb/ /app/dlb/
 COPY --chown=${UID}:${GID} frontend/ /app/frontend/
 COPY --chown=${UID}:${GID} requirements.txt README.md /app/
+RUN printf '{"commit":"%s","build_em":"%s"}\n' "${DLB_BUILD_COMMIT}" "${DLB_BUILD_DATE}" > /app/dlb/_build.json \
+ && chown "${UID}:${GID}" /app/dlb/_build.json
 USER ${UID}:${GID}
 
 # Sem argumento a imagem de produção sobe o agendador, não uma sync avulsa.

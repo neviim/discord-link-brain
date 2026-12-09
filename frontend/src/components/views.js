@@ -423,11 +423,27 @@ export function renderTimelineView(filtered, state) {
 }
 
 export function renderConceptsView(derivados, state) {
-  const { conceptsList, filtered } = derivados;
+  const { filtered } = derivados;
+  const baseConcepts = derivados.constellationConcepts || derivados.conceptsList || [];
+  const baseLinks = derivados.constellationLinks || state.allLinks || [];
   const activeSet = new Set(state.concepts.map(normalizar));
 
-  const rankHtml = conceptsList
-    .slice(0, 48)
+  const minAff = Number(state.constellationMinAffinity) || 0;
+  const filterText = String(state.constellationFilter || "");
+  const filterNorm = normalizar(filterText);
+  const limit = state.constellationLimit !== undefined ? Number(state.constellationLimit) : 26;
+  const scope = state.constellationScope === "filtered" ? "filtered" : "all";
+
+  const exibidosNoGrafo = limit > 0 ? Math.min(limit, baseConcepts.length) : baseConcepts.length;
+
+  // Índice de Conceitos: sem limite artificial — mostra todos (e respeita o campo de busca se preenchido)
+  const listaIndice = filterNorm
+    ? baseConcepts.filter(
+        (c) => normalizar(c.nome).includes(filterNorm) || (c.key || "").includes(filterNorm)
+      )
+    : baseConcepts;
+
+  const rankHtml = listaIndice
     .map((c) => {
       const ativo = activeSet.has(c.key);
       return `
@@ -444,8 +460,7 @@ export function renderConceptsView(derivados, state) {
     })
     .join("");
 
-  const minAff = Number(state.constellationMinAffinity) || 0;
-  const filterText = String(state.constellationFilter || "");
+  const escopoRotulo = scope === "filtered" ? "filtro atual" : "acervo todo";
 
   return `
     <div class="concepts-layout">
@@ -468,22 +483,34 @@ export function renderConceptsView(derivados, state) {
             id="constellation-filter-input"
             class="constellation-search-input"
             value="${escapeHtml(filterText)}"
-            placeholder="Filtrar conceitos no grafo…"
+            placeholder="Filtrar conceitos no grafo e no índice…"
             autocomplete="off"
             spellcheck="false"
-            aria-label="Filtrar conceitos no grafo"
+            aria-label="Filtrar conceitos no grafo e no índice"
           />
+          <div class="segmented" role="group" aria-label="Escopo dos dados na constelação">
+            <button type="button" class="seg-btn ${scope === "all" ? "active" : ""}" data-constellation-scope="all" title="Usar todos os links do acervo">Acervo todo</button>
+            <button type="button" class="seg-btn ${scope === "filtered" ? "active" : ""}" data-constellation-scope="filtered" title="Usar apenas os links filtrados na barra lateral">Filtro atual (${filtered.length})</button>
+          </div>
+          <div class="segmented" role="group" aria-label="Quantidade de nós na constelação">
+            <button type="button" class="seg-btn ${limit === 26 ? "active" : ""}" data-constellation-limit="26">26</button>
+            <button type="button" class="seg-btn ${limit === 50 ? "active" : ""}" data-constellation-limit="50">50</button>
+            <button type="button" class="seg-btn ${limit === 100 ? "active" : ""}" data-constellation-limit="100">100</button>
+            <button type="button" class="seg-btn ${limit === 0 ? "active" : ""}" data-constellation-limit="0">Todos</button>
+          </div>
           <div class="segmented" role="group" aria-label="Filtro de afinidade das conexões">
             <button type="button" class="seg-btn ${minAff === 0 ? "active" : ""}" data-constellation-affinity="0">Todos</button>
             <button type="button" class="seg-btn ${minAff === 0.35 ? "active" : ""}" data-constellation-affinity="0.35">Médios+</button>
             <button type="button" class="seg-btn ${minAff === 0.58 ? "active" : ""}" data-constellation-affinity="0.58">Fortes</button>
           </div>
         </div>
-        ${renderConstelacaoConceitos(conceptsList, state.allLinks, state.concepts, {
+        ${renderConstelacaoConceitos(baseConcepts, baseLinks, state.concepts, {
           minAffinity: minAff,
           filterText,
+          limit,
         })}
         <div class="constellation-legend">
+          <span class="constellation-shown-pill">Exibindo ${exibidosNoGrafo} de ${baseConcepts.length} conceitos (${escopoRotulo})</span>
           <span class="legend-item"><span class="legend-dot wiki"></span>Com página em 20_WIKI/</span>
           <span class="legend-item"><span class="legend-dot cand"></span>Candidato (#acao/expandir)</span>
           <span class="legend-item"><span class="legend-dot sel"></span>Selecionado (atração central)</span>
@@ -495,12 +522,12 @@ export function renderConceptsView(derivados, state) {
       <section class="concepts-rank-card">
         <div class="temporal-header">
           <div>
-            <span class="temporal-eyebrow">ÍNDICE DE CONCEITOS</span>
-            <h2 class="temporal-title">${conceptsList.length} conceitos mapeados</h2>
+            <span class="temporal-eyebrow">ÍNDICE DE CONCEITOS · ${escapeHtml(escopoRotulo.toUpperCase())}</span>
+            <h2 class="temporal-title">${listaIndice.length} de ${baseConcepts.length} conceitos</h2>
           </div>
         </div>
         <div class="concept-rank-list">
-          ${rankHtml || `<p class="filters-empty">Nenhum conceito extraído ainda.</p>`}
+          ${rankHtml || `<p class="filters-empty">Nenhum conceito encontrado para este recorte.</p>`}
         </div>
       </section>
     </div>

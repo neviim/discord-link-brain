@@ -298,6 +298,8 @@ export function criarModeloConstelacao(
 ) {
   const minAffinityRaw = Number(opts?.minAffinity ?? 0);
   const minAffinity = Number.isFinite(minAffinityRaw) ? Math.max(0, minAffinityRaw) : 0;
+  const limitRaw = opts?.limit !== undefined ? Number(opts.limit) : 26;
+  const maxNodes = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 0; // 0 = todos
   const filterNorm = normalizar(opts?.filterText || "");
   const hasFilter = Boolean(filterNorm);
 
@@ -314,19 +316,19 @@ export function criarModeloConstelacao(
     };
   });
 
-  let top;
+  let ordenados = listaNormalizada;
   if (hasFilter) {
     const casam = listaNormalizada.filter((c) => c.matchesFilter);
     const demais = listaNormalizada.filter((c) => !c.matchesFilter);
-    top = [...casam, ...demais].slice(0, 26);
-  } else {
-    top = listaNormalizada.slice(0, 26);
+    ordenados = [...casam, ...demais];
   }
+  const top = maxNodes > 0 ? ordenados.slice(0, maxNodes) : ordenados;
 
   const cx = CONSTELLATION_W / 2;
   const cy = CONSTELLATION_H / 2;
   const activeSet = new Set((activeConcepts || []).map(normalizar));
   const maxTotal = Math.max(...top.map((c) => c.total || 0), 1);
+  const denso = top.length > 40;
 
   const nodes = top.map((c, idx) => {
     const salvo = cachePosicoesConstelacao.get(c.key);
@@ -341,11 +343,14 @@ export function criarModeloConstelacao(
     } else {
       // Espiral áurea determinística como ponto de partida limpo
       const ang = idx * 2.399963229728653;
-      const raio = 48 + Math.sqrt(idx) * 44;
-      x = cx + Math.cos(ang) * Math.min(raio, cx - 54);
-      y = cy + Math.sin(ang) * Math.min(raio * 0.78, cy - 48);
+      const escala = denso ? 30 : 44;
+      const raio = (denso ? 32 : 48) + Math.sqrt(idx) * escala;
+      x = cx + Math.cos(ang) * Math.min(raio, cx - 42);
+      y = cy + Math.sin(ang) * Math.min(raio * 0.78, cy - 38);
     }
-    const r = 13 + ((c.total || 0) / maxTotal) * 17;
+    const r = denso
+      ? 9 + ((c.total || 0) / maxTotal) * 13
+      : 13 + ((c.total || 0) / maxTotal) * 17;
     const mass = 1 + (c.total || 0) * 0.35;
     return {
       ...c,
@@ -595,9 +600,9 @@ export function renderConstelacaoConceitos(conceptsList, links, activeConcepts, 
     return `<div class="empty-state"><h3>Sem conceitos ainda</h3><p>Os conceitos extraídos aparecerão conectados aqui.</p></div>`;
   }
 
-  // Se ainda não havia posições cacheadas, pré-assenta 42 passos para já nascer harmonioso
+  // Se ainda não havia posições cacheadas, pré-assenta para já nascer harmonioso
   const jaTinhaCache = modelo.nodes.some((c) => cachePosicoesConstelacao.has(c.key));
-  const passosIniciais = jaTinhaCache ? 4 : 42;
+  const passosIniciais = jaTinhaCache ? 4 : modelo.nodes.length > 60 ? 22 : 42;
   for (let i = 0; i < passosIniciais; i++) {
     passoFisicaConstelacao(modelo, { damping: 0.84 });
   }
@@ -678,11 +683,12 @@ export function montarConstelacaoGravitacional(
 ) {
   if (!svgEl) return null;
 
-  const { onSelectConcept, minAffinity = 0, filterText = "" } = opts || {};
+  const { onSelectConcept, minAffinity = 0, filterText = "", limit = 26 } = opts || {};
 
   const modelo = criarModeloConstelacao(conceptsList, links, activeConcepts, {
     minAffinity,
     filterText,
+    limit,
   });
   const nodeEls = new Map();
   const edgeEls = new Map();

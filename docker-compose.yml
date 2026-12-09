@@ -49,6 +49,8 @@ services:
       args:
         UID: ${DLB_UID:-1000}
         GID: ${DLB_GID:-1000}
+        DLB_BUILD_COMMIT: ${DLB_BUILD_COMMIT:-dev}
+        DLB_BUILD_DATE: ${DLB_BUILD_DATE:-}
     image: discord-link-brain:prod
     container_name: dlb-prod
     user: "${DLB_UID:-1000}:${DLB_GID:-1000}"
@@ -123,6 +125,8 @@ services:
       args:
         UID: ${DLB_UID:-1000}
         GID: ${DLB_GID:-1000}
+        DLB_BUILD_COMMIT: ${DLB_BUILD_COMMIT:-dev}
+        DLB_BUILD_DATE: ${DLB_BUILD_DATE:-}
     user: "${DLB_UID:-1000}:${DLB_GID:-1000}"
     restart: unless-stopped
     command: responder
@@ -169,6 +173,8 @@ services:
       args:
         UID: ${DLB_UID:-1000}
         GID: ${DLB_GID:-1000}
+        DLB_BUILD_COMMIT: ${DLB_BUILD_COMMIT:-dev}
+        DLB_BUILD_DATE: ${DLB_BUILD_DATE:-}
     user: "${DLB_UID:-1000}:${DLB_GID:-1000}"
     restart: unless-stopped
     command: ["painel", "--host", "0.0.0.0", "--porta", "8765"]

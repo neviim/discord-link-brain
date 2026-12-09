@@ -25,10 +25,12 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import re
 import secrets
 import signal
 import socket
+import subprocess
 import threading
 import time
 from datetime import date, datetime, timezone
@@ -106,6 +108,64 @@ SSE_INTERVALO_S = 5.0
 # folga para um usuário com abas abertas; sem teto, aba recarregada mil vezes
 # viraria mil threads.
 SSE_MAXIMO = 4
+
+VERSAO_APP = "2.0.0"
+_CACHE_BUILD: dict | None = None
+
+
+def info_build() -> dict:
+    """Versão da aplicação, commit e instante do build (em cache por processo).
+
+    Ordem de leitura:
+      1. `dlb/_build.json` gravado no build da imagem Docker (`prod`);
+      2. variáveis `DLB_BUILD_COMMIT` / `DLB_BUILD_DATE`;
+      3. `git rev-parse --short HEAD` quando rodando direto do clone no host.
+    """
+    global _CACHE_BUILD
+    if _CACHE_BUILD is not None:
+        return dict(_CACHE_BUILD)
+
+    commit = ""
+    build_em = ""
+
+    meta_build = Path(__file__).parent / "_build.json"
+    if meta_build.is_file():
+        try:
+            bruto = json.loads(meta_build.read_text(encoding="utf-8"))
+            commit = str(bruto.get("commit") or "").strip()
+            build_em = str(bruto.get("build_em") or "").strip()
+        except (OSError, ValueError):
+            pass
+
+    if not commit:
+        commit = (os.environ.get("DLB_BUILD_COMMIT") or "").strip()
+    if not build_em:
+        build_em = (os.environ.get("DLB_BUILD_DATE") or "").strip()
+
+    if not commit or commit == "dev":
+        try:
+            saida = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(Path(__file__).resolve().parent.parent),
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if saida.returncode == 0 and saida.stdout.strip():
+                commit = saida.stdout.strip()
+        except OSError:
+            pass
+
+    commit = commit or "dev"
+    rotulo = f"v{VERSAO_APP} · {commit}"
+    _CACHE_BUILD = {
+        "versao": VERSAO_APP,
+        "commit": commit,
+        "build_em": build_em,
+        "rotulo": rotulo,
+    }
+    return dict(_CACHE_BUILD)
 
 
 class Erro(RuntimeError):
@@ -591,12 +651,19 @@ def _pagina(
     `pagina` direto, de propósito: antes de autenticar, o painel não conta o que
     falta na configuração de quem hospeda.
     """
+    build = info_build()
+    selo_build = substituir(
+        ' <span class="build-tag" title="Build $build_em">$rotulo</span>',
+        build_em=build["build_em"] or "local",
+        rotulo=build["rotulo"],
+    )
+    rodape_final = juntar([rodape, selo_build], "") if rodape else selo_build
     return pagina(
         titulo,
         corpo,
         ativo=ativo,
         vault=str(estado.cfg.vault_path),
-        rodape=rodape,
+        rodape=rodape_final,
         faixa=_alertas_config(estado),
     )
 
@@ -2074,6 +2141,7 @@ class Handler(BaseHTTPRequestHandler):
                         "areas": list(AREAS),
                         "triagens": list(TRIAGENS),
                         "exige_token": self.estado.exige_token,
+                        "build": info_build(),
                     },
                     corpo,
                 )

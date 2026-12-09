@@ -79,6 +79,7 @@ export function criarStore() {
     csrf: "",
     vaultPath: "",
     vaultNome: "",
+    buildInfo: null,
 
     // Saúde do pipeline (/api/estado + /api/executar)
     pipelineEstado: null,
@@ -142,6 +143,8 @@ export function criarStore() {
     // Controles da Constelação de Conceitos
     constellationMinAffinity: 0, // 0 = todos, 0.35 = médios+, 0.58 = só fortes
     constellationFilter: "",
+    constellationLimit: 26, // 26 | 50 | 100 | 0 (todos)
+    constellationScope: "all", // "all" | "filtered"
 
     // Assistente IA
     chatLoading: false,
@@ -186,6 +189,8 @@ export function criarStore() {
     if (meta.vaultPath !== undefined) state.vaultPath = meta.vaultPath;
     if (meta.vault_nome !== undefined) state.vaultNome = meta.vault_nome;
     else if (meta.vaultNome !== undefined) state.vaultNome = meta.vaultNome;
+    if (meta.build !== undefined) state.buildInfo = meta.build;
+    else if (meta.buildInfo !== undefined) state.buildInfo = meta.buildInfo;
     if (meta.temasApi !== undefined) state.temasApi = meta.temasApi;
     if (meta.sinteses !== undefined) {
       state.sinteses = {
@@ -607,6 +612,45 @@ export function criarStore() {
       }))
       .sort((a, b) => b.total - a.total || a.nome.localeCompare(b.nome, "pt-BR"));
 
+    // Escopo da Constelação: acervo inteiro ou apenas o recorte filtrado atual
+    let constellationLinks = state.allLinks;
+    let constellationConcepts = conceptsList;
+    if (state.constellationScope === "filtered") {
+      constellationLinks = filtered;
+      const filtMap = new Map();
+      for (const item of filtered) {
+        for (const c of item.conceitos) {
+          const k = normalizar(c);
+          if (!k) continue;
+          const ehCandidato = item._semPaginaSet.has(c);
+          if (!filtMap.has(k)) {
+            filtMap.set(k, {
+              nome: c,
+              key: k,
+              total: 0,
+              temPagina: !ehCandidato,
+              dias: new Set(),
+              links: [],
+              categorias: new Set(),
+            });
+          }
+          const entry = filtMap.get(k);
+          entry.total += 1;
+          if (!ehCandidato) entry.temPagina = true;
+          if (item.dia) entry.dias.add(item.dia);
+          entry.links.push(item.nome);
+          entry.categorias.add(item.categoria);
+        }
+      }
+      constellationConcepts = Array.from(filtMap.values())
+        .map((c) => ({
+          ...c,
+          diasCount: c.dias.size,
+          categorias: Array.from(c.categorias),
+        }))
+        .sort((a, b) => b.total - a.total || a.nome.localeCompare(b.nome, "pt-BR"));
+    }
+
     const topDomains = Object.entries(domainCounts)
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 10);
@@ -651,6 +695,8 @@ export function criarStore() {
       topDomains,
       domainValueStats,
       conceptsList,
+      constellationLinks,
+      constellationConcepts,
       daysCount: daysSet.size,
       activeCategoriesCount,
       smartCounts: {

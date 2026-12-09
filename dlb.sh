@@ -133,6 +133,11 @@ fi
 
 mkdir -p .state
 
+# Metadados de build da imagem (commit + timestamp UTC) para exibição no painel/observatório.
+DLB_BUILD_COMMIT="${DLB_BUILD_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}"
+DLB_BUILD_DATE="${DLB_BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+export DLB_BUILD_COMMIT DLB_BUILD_DATE
+
 # nota: `exec` ignora funções do shell, então as chamadas abaixo usam `docker compose` direto.
 
 usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }

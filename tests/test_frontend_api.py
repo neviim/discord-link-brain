@@ -318,6 +318,10 @@ class TestFrontendEApi(PainelCase):
         self.assertEqual(c, 200)
         meta = self.json_de("/api/meta")
         self.assertEqual(meta["vault_nome"], self.root.name)
+        self.assertIn("build", meta)
+        self.assertTrue(meta["build"]["versao"])
+        self.assertTrue(meta["build"]["commit"])
+        self.assertIn(meta["build"]["versao"], meta["build"]["rotulo"])
 
     def test_api_reclassificar_json_altera_categoria_e_area_com_csrf(self):
         res = self.escrever("https://ex.com/rec", "Nota para reclassificar", ["Obsidian"])

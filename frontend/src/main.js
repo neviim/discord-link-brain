@@ -57,6 +57,8 @@ const el = {
   omniboxDropdown: document.getElementById("omnibox-dropdown"),
   sourcePill: document.getElementById("btn-source-pill"),
   sourceLabel: document.getElementById("source-label"),
+  buildBadge: document.getElementById("build-version-badge"),
+  sidebarBuildMeta: document.getElementById("sidebar-build-meta"),
   pipelinePopover: document.getElementById("pipeline-popover"),
   batchBar: document.getElementById("batch-bar"),
   batchCount: document.getElementById("batch-count"),
@@ -162,6 +164,7 @@ async function carregarDados({ silencioso = false } = {}) {
         csrf: meta?.csrf || "",
         vaultPath: meta?.vault || "",
         vaultNome: meta?.vault_nome || "",
+        build: meta?.build || null,
         temasApi: temas,
         sinteses: DEMO_SINTESES,
         demoReason:
@@ -174,6 +177,7 @@ async function carregarDados({ silencioso = false } = {}) {
         csrf: meta?.csrf || "",
         vaultPath: meta?.vault || "",
         vaultNome: meta?.vault_nome || "",
+        build: meta?.build || null,
         temasApi: temas,
         sinteses: sinteses || { mensais: [], semanais: [] },
         demoReason: "",
@@ -424,6 +428,19 @@ function renderStatusHeader(state) {
     el.modeBannerReason.textContent = state.demoReason || "Exibindo acervo de exemplo.";
     el.btnToggleDemo.classList.toggle("hidden", !state.liveAvailable);
   }
+
+  const buildRotulo = state.buildInfo?.rotulo || (live ? "v2.0.0" : "v2.0.0 · local");
+  const buildTip = state.buildInfo?.build_em
+    ? `Versão ${buildRotulo} · build em ${state.buildInfo.build_em}`
+    : `Versão ${buildRotulo}`;
+  if (el.buildBadge) {
+    el.buildBadge.textContent = buildRotulo;
+    el.buildBadge.title = buildTip;
+  }
+  if (el.sidebarBuildMeta) {
+    el.sidebarBuildMeta.textContent = buildRotulo;
+    el.sidebarBuildMeta.title = buildTip;
+  }
 }
 
 function renderPipeline(state) {
@@ -542,13 +559,14 @@ function renderMainStage(state, derivados) {
     if (svgEl) {
       constelacaoCtrl = montarConstelacaoGravitacional(
         svgEl,
-        derivados.conceptsList,
-        state.allLinks,
+        derivados.constellationConcepts || derivados.conceptsList,
+        derivados.constellationLinks || state.allLinks,
         state.concepts,
         {
           onSelectConcept: (nome) => store.toggleInArray("concepts", nome),
           minAffinity: state.constellationMinAffinity,
           filterText: state.constellationFilter,
+          limit: state.constellationLimit,
         }
       );
     }
@@ -1329,6 +1347,22 @@ function bindEvents() {
     if (affBtn) {
       store.setState({
         constellationMinAffinity: Number(affBtn.dataset.constellationAffinity) || 0,
+      });
+      return;
+    }
+
+    const scopeBtn = ev.target.closest("[data-constellation-scope]");
+    if (scopeBtn) {
+      store.setState({
+        constellationScope: scopeBtn.dataset.constellationScope === "filtered" ? "filtered" : "all",
+      });
+      return;
+    }
+
+    const limitBtn = ev.target.closest("[data-constellation-limit]");
+    if (limitBtn) {
+      store.setState({
+        constellationLimit: Number(limitBtn.dataset.constellationLimit) || 0,
       });
       return;
     }
