@@ -750,6 +750,15 @@
         });
     });
 
+    if (img) {
+      img.addEventListener("click", function () {
+        img.classList.toggle("is-ampliado");
+      });
+      document.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape") img.classList.remove("is-ampliado");
+      });
+    }
+
     if (btnCopiar) {
       btnCopiar.addEventListener("click", function () {
         if (!uriAtual || !navigator.clipboard) return;

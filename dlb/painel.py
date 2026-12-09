@@ -1653,9 +1653,9 @@ _LOGIN = """<div class="login-wrap">
       <div class="nostr-connect">
         <button type="button" id="btn-nostr-connect" class="btn-secundario"$nostr_dis>Mostrar QR para o Amber (Nostr Connect · NIP-46)</button>
         <div id="nostr-connect-area" class="nostr-connect-area" hidden>
-          <img id="nostr-connect-qr" class="nostr-connect-qr" alt="QR Code de conexão Nostr Connect" width="240" height="240">
+          <img id="nostr-connect-qr" class="nostr-connect-qr" alt="QR Code de conexão Nostr Connect — toque para ampliar" title="Toque para ampliar" width="360" height="360">
           <div class="nostr-connect-ajuda">
-            <p class="detalhe">No Amber, toque em <strong>+</strong> / <strong>Conectar app</strong> e leia o QR. Depois aprove a assinatura do login. O celular precisa alcançar este painel (mesma rede).</p>
+            <p class="detalhe">No Amber, toque em <strong>+</strong> / <strong>Conectar app</strong> e leia o QR. Depois aprove a assinatura do login. O celular precisa alcançar este painel (mesma rede). Se a câmera não ler, <strong>toque no QR para ampliar</strong>.</p>
             <p class="detalhe"><a id="nostr-connect-link" href="#">Abrir no app deste aparelho</a> · <button type="button" id="btn-nostr-connect-copiar" class="btn-link">Copiar link</button></p>
           </div>
         </div>

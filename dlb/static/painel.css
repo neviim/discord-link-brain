@@ -1882,13 +1882,26 @@ fieldset.config-group .campo {
 }
 
 .nostr-connect-qr {
-  width: 240px;
-  height: 240px;
+  width: min(360px, 100%);
+  height: auto;
+  aspect-ratio: 1;
   padding: 8px;
   border-radius: var(--radius-sm);
   background: #fff;
   border: 1px solid var(--amber-border);
-  image-rendering: pixelated;
+  cursor: zoom-in;
+}
+
+/* Ampliado: ocupa a tela para a câmera do celular separar os módulos. */
+.nostr-connect-qr.is-ampliado {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(92vw, 92vh);
+  z-index: 1000;
+  padding: 16px;
+  cursor: zoom-out;
+  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.82);
 }
 
 .nostr-connect-ajuda {

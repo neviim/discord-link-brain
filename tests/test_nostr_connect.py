@@ -98,7 +98,7 @@ class TestGerenciador(unittest.TestCase):
         self.assertEqual(len(cliente), 64)
         self.assertEqual(params["relay"], "ws://painel:8765/nostr-relay")
         self.assertEqual(params["perms"], "sign_event:22242")
-        self.assertEqual(len(params["secret"]), 32)
+        self.assertEqual(len(params["secret"]), 16)
         self.assertTrue(s["qr"].startswith("data:image/svg+xml;base64,"))
         self.assertIn(b"<svg", base64.b64decode(s["qr"].split(",", 1)[1]))
 

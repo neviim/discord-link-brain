@@ -45,7 +45,7 @@ MAX_EVENTOS = 512
 JANELA_EVENTO_S = 600
 MAX_CONTEUDO = 32 * 1024
 MAX_ASSINATURAS_POR_CONEXAO = 8
-NOME_CLIENTE = "LinkBrain Painel"
+NOME_CLIENTE = "LinkBrain"
 PERMISSOES = "sign_event:22242"
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -121,7 +121,10 @@ class GerenciadorConnect:
             id=secrets.token_urlsafe(32),
             priv=priv,
             pub=nip44.chave_publica(priv),
-            segredo=secrets.token_hex(16),
+            # 64 bits bastam para um segredo de 5 minutos, e cada caractere a
+            # menos na URI deixa o QR menos denso — com 32 caracteres ele ficava
+            # na versão 11 e a câmera do celular não lia na tela.
+            segredo=secrets.token_hex(8),
             host=(host or "").strip(),
             relay_url=relay_url,
             expira=time.time() + self._ttl,
