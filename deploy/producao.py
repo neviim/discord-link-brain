@@ -718,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{c.fraco}commit      {c.zero} {c.forte}{commit_final}{c.zero}  ·  tempo total: {total_s:.1f}s",
                     f"{c.fraco}observatório{c.zero} {c.ciano}http://{alvo.host}:{alvo.porta}/app/{c.zero}",
                     f"{c.fraco}painel      {c.zero} http://{alvo.host}:{alvo.porta}/",
-                    f"{c.fraco}ver token   {c.zero} ssh {alvo.user}@{alvo.host} 'grep ^PAINEL_TOKEN= {alvo.deploy_dir}/.env'",
+                    f"{c.fraco}ver token   {c.zero} ssh {alvo.user}@{alvo.host} 'grep \"^PAINEL_TOKEN\\b\" {alvo.deploy_dir}/.env'",
                 ],
                 tom=c.verde,
             )
