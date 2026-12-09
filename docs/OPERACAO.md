@@ -15,7 +15,40 @@ removidos; o backup da virada está lá em `~/backups/dlb-migracao-zimaos-202612
 | Vault | `/DATA/AppData/obsidian/config/ObsidianVault/homelabvault`, o mesmo que o Obsidian web abre em `https://192.168.15.10:15324/` |
 | Logins do Claude e do Codex | `/DATA/AppData/discord-link-brain-login/{claude,codex}` |
 | Binários | `bin/claude` e `bin/codex` dentro do projeto |
-| Deploy | `deploy/deploy.sh` (o padrão já é este host) |
+| Containers ativos (`prod`) | `dlb-prod` (agendador), `dlb-responder` (`?buscar`) e `dlb-painel` (Painel + Observatório `:8765`) |
+| Observatório web | `http://192.168.15.10:8765/app/` (protegido por `PAINEL_TOKEN`) |
+| Deploy | `./deploy/producao.py` (orquestrador em 7 módulos) ou `./deploy/deploy.sh` |
+
+### Deploy automatizado (`deploy/producao.py`)
+
+O script `./deploy/producao.py` executa todos os passos de publicação em um único
+comando, separado em **7 módulos** no terminal (com cores, cronômetro por passo e
+rollback automático caso algum container não fique saudável):
+
+```bash
+./deploy/producao.py                 # fluxo completo: testes → push → deploy → saúde → HTTP
+./deploy/producao.py --seco          # ensaio completo sem alterar GitHub nem servidor
+./deploy/producao.py --status        # painel rápido da saúde dos 3 containers e do /app/
+./deploy/producao.py --sem-testes    # pula a suíte local para deploy rápido
+./deploy/producao.py --forcar-rebuild # reconstrói imagens mesmo sem commit novo
+```
+
+Os 7 módulos executados em sequência:
+
+1. **Pré-voo Local** — confere branch/commit, valida sintaxe JS de `frontend/` (`node --check`), verifica a guarda CSP (zero `style=` inline) e roda a suíte `unittest`.
+2. **Sincronização GitHub** — verifica commits locais à frente e executa `git push origin master`.
+3. **Conexão & Pré-requisitos no Servidor** — testa SSH sem senha, repositório remoto limpo, `.env` presente e Docker Compose v2.
+4. **Segurança do Painel (`.env` remoto)** — garante `PAINEL_TOKEN` (gerado lá dentro com `0600`, nunca exibido) e `PAINEL_HOSTS`.
+5. **Atualização & Build Docker** — `git merge --ff-only` e `./dlb.sh prod up` (sobe `dlb-prod`, `dlb-responder` e `dlb-painel` sob trava `.deploy.lock`).
+6. **Healthcheck dos Containers** — aguarda os três containers ficarem `healthy` (faz rollback automático para o commit anterior se falhar).
+7. **Validação HTTP** — confirma `/static/painel.css` (`200`) e `/app/` (`401` exigindo login).
+
+**Acessar o Observatório em produção:** abra `http://192.168.15.10:8765/app/` e, para
+consultar o token no seu terminal sem expô-lo em logs ou no repositório:
+
+```bash
+ssh neviim@192.168.15.10 'grep "^PAINEL_TOKEN\b" /DATA/AppData/discord-link-brain/.env'
+```
 
 **Por que o `.env` fixa `DLB_UID=1000`.** O vault pertence ao container do
 Obsidian (`PUID=1000`), e o usuário do SSH é o 999. Rodando como 999, o dlb não

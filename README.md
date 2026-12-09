@@ -120,18 +120,23 @@ OBSIDIAN_VAULT=~/Documents/Obsidian/vault
 > para ler canais aos quais só você tem acesso, mas automatizar uma conta
 > pessoal viola os Termos de Serviço do Discord e pode banir a conta. Use bot.
 
-## Painel
+## Painel & Observatório
 
-Seis telas no navegador — o que rodou, o que está pendente, a agenda, o acervo, um
-chat sobre ele e a configuração. Roda no host, sem dependência nova:
+Sete telas operacionais (`/`) + o **LinkBrain Observatory** (`/app/`, em `frontend/`),
+sem dependência externa — busca com operadores e autocomplete, categorias, radar
+temporal, constelação gravitacional de conceitos, ritual de triagem, estrelas, notas
+pessoais, redescobrir, sínteses na linha do tempo e chat IA:
 
 ```bash
-python3 -m dlb painel                 # http://127.0.0.1:8765
+python3 -m dlb painel                 # http://127.0.0.1:8765  e  /app/
+./deploy/producao.py                  # deploy completo em produção (7 módulos)
+./deploy/producao.py --status         # saúde dos 3 containers e validação HTTP
 ```
 
-Sem `PAINEL_TOKEN` no `.env` ele só sobe em `127.0.0.1`, de propósito. Para acessar
-de outra máquina pela tailnet, e para subir junto com o sistema pelo systemd, o
-passo a passo está em **[docs/PAINEL.md](docs/PAINEL.md)**.
+Sem `PAINEL_TOKEN` no `.env` ele só sobe em `127.0.0.1`, de propósito. Para detalhes de
+autenticação, systemd e acesso remoto, veja **[docs/PAINEL.md](docs/PAINEL.md)** e
+**[frontend/README.md](frontend/README.md)**; para deploy no ZimaCube, veja
+**[docs/OPERACAO.md](docs/OPERACAO.md)**.
 
 ## Uso
 

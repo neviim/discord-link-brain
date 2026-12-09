@@ -128,6 +128,7 @@ Duas coisas que o serviço **não** faz sozinho:
 | **Acervo** (`/acervo`) | As notas de `50_LINKS/`, com busca literal por título, resumo, domínio e conceito, e faceta por triagem. |
 | **Chat** (`/chat`) | Pergunta em linguagem natural sobre o acervo, respondida pelo mesmo código que `dlb buscar`. |
 | **Configuração** (`/config`) | As 55 chaves do `.env` em formulário, com validação, backup e o estado *salvo ≠ aplicado*. |
+| **Explorador / Observatório** (`/app/`) | Interface interativa em `frontend/` (zero dependências, mesma CSP estrita): Omnibox com operadores e autocomplete, Radar Temporal contínuo, Hub de 10 categorias + Taxa de Valor por Fonte, Linha do Tempo com sínteses semanais/mensais, Constelação gravitacional/elástica de conceitos com zoom/pan, Ritual de Triagem (Inbox Zero), Redescobrir, ações em lote, estrelas (`1–5`), `## Minhas notas`, reclassificação cirúrgica e botão *Abrir no Obsidian*. Ver [frontend/README.md](../frontend/README.md). |
 
 Cada tela tem um JSON equivalente, para `curl` e para script:
 
@@ -137,8 +138,18 @@ curl -s localhost:8765/api/execucoes  | jq '.execucoes[0]'
 curl -s localhost:8765/api/agenda     | jq '.modo, .slots[].proximo'
 curl -s localhost:8765/api/acervo     | jq '.total, .resumo.por_triagem'
 curl -s 'localhost:8765/api/acervo?q=nostr&triagem=inbox&limite=20' | jq '.no_filtro'
+curl -s localhost:8765/api/temas      | jq '.maduros'
+curl -s localhost:8765/api/ressurgir  | jq '.elegiveis, .itens[].titulo'
+curl -s localhost:8765/api/sinteses   | jq '.mensais[].rotulo'
 curl -s 'localhost:8765/api/chat?q=o+que+eu+sei+de+nostr'             | jq -r '.resposta.texto'
 ```
+
+> **Modo container em produção (`dlb-painel`):** no ZimaCube (`192.168.15.10`), o painel e
+> o Observatório sobem junto do `docker-compose.yml` (`profile: prod`, porta `8765`,
+> `user: 1000:1000` para gravar em `50_LINKS/` e exigir `PAINEL_TOKEN`). Sem montar
+> `docker.sock`, todas as operações de leitura, chat IA, triagem, estrelas, notas, lote e
+> reclassificação funcionam; apenas o botão *Aplicar container* de `/config` fica fora do
+> container (atualizações seguem por `./deploy/producao.py`).
 
 ## O dashboard, e por que ele é leve
 
