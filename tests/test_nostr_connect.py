@@ -302,6 +302,27 @@ class TestFluxoHTTP(PainelCase):
         self.assertEqual(json.loads(corpo2)["fase"], "expirado")
         self.assertNotIn("Set-Cookie", cab2)
 
+    def test_chave_nao_autorizada_mostra_quem_assinou(self):
+        _, _, corpo = _http(self.porta, "/api/auth/nostr/connect/novo")
+        sessao = json.loads(corpo)
+        amber = AmberFalso(sessao["uri"], priv=PRIV_INTRUSO)
+        ws_cli = ClienteWS(self.porta, self.host)
+        try:
+            ws_cli.enviar(["REQ", "amber", {"kinds": [24133], "#p": [amber.pub]}])
+            ws_cli.esperar(lambda m: m[0] == "EOSE")
+            ws_cli.enviar(["EVENT", amber.resposta_connect()])
+            pedido = ws_cli.esperar(lambda m: m[0] == "EVENT" and m[1] == "amber")[2]
+            ws_cli.enviar(["EVENT", amber.responder_pedido(pedido)])
+            ws_cli.esperar(lambda m: m[0] == "OK" and m[1] != pedido["id"])
+        finally:
+            ws_cli.fechar()
+        _, cab, corpo = _http(self.porta, f"/api/auth/nostr/connect/estado?id={sessao['id']}")
+        estado = json.loads(corpo)
+        self.assertEqual(estado["fase"], "erro")
+        self.assertIn("não autorizada", estado["erro"])
+        self.assertIn(nostr_auth.codificar_npub(nip44.chave_publica(PRIV_INTRUSO)), estado["erro"])
+        self.assertNotIn("Set-Cookie", cab)
+
     def test_relay_sem_upgrade_responde_descricao(self):
         codigo, _, corpo = _http(self.porta, "/nostr-relay")
         self.assertEqual(codigo, 200)

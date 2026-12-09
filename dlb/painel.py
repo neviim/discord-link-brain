@@ -394,7 +394,17 @@ class Estado:
             motivo = str(getattr(res, "motivo", "") or getattr(res, "erro", "") or "")
 
         if not ok:
-            return None, "", motivo or "Assinatura Nostr recusada."
+            motivo = motivo or "Assinatura Nostr recusada."
+            if "não autorizada" in motivo:
+                # Dizer QUAL chave assinou é o que permite resolver: o Amber pode
+                # ter várias contas e assinar com outra. É chave pública — mostrar
+                # não expõe nada; e só aparece para quem acabou de assinar.
+                pub = evento.get("pubkey") if isinstance(evento, dict) else None
+                try:
+                    motivo += f" Quem assinou: {mod.codificar_npub(pub)}."
+                except (TypeError, ValueError):
+                    pass
+            return None, "", motivo
 
         sessao = secrets.token_urlsafe(32)
         self.sessoes.add(sessao)
