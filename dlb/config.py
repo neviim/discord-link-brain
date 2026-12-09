@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dlb.nostr_auth import normalizar_lista_npubs
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Flags de toda chamada ao `claude -p`. O prompt carrega texto de páginas da
@@ -131,6 +133,10 @@ class Config:
     # (`maquina.SEU-TAILNET.ts.net`) ou para um proxy com domínio próprio.
     painel_hosts: str = ""
 
+    # Chaves públicas Nostr autorizadas a entrar no painel (NIP-07 / NIP-55).
+    # Vazio = login Nostr desligado. Aceita npub1... (Bech32) ou hex de 64 chars.
+    painel_nostr_npubs: tuple[str, ...] = ()
+
     # O painel precisa ler o **arquivo**, não o ambiente do processo:
     # `from_env` usa `setdefault`, então `os.environ` é uma mistura de `.env` com
     # o que já estava exportado no shell. Para a tela dizer "o arquivo diz X",
@@ -213,6 +219,16 @@ class Config:
             os.environ.get("OBSIDIAN_VAULT", str(cls.vault_path))
         ).expanduser()
 
+        raw_nostr_npubs = os.environ.get("PAINEL_NOSTR_NPUBS", "").strip()
+        try:
+            painel_nostr_npubs = (
+                normalizar_lista_npubs(raw_nostr_npubs) if raw_nostr_npubs else ()
+            )
+        except ValueError as exc:
+            if estrito:
+                raise ConfigError(f"PAINEL_NOSTR_NPUBS inválido: {exc}") from None
+            painel_nostr_npubs = ()
+
         return cls(
             faltando=tuple(faltando),
             discord_token=token,
@@ -264,6 +280,7 @@ class Config:
             temas_limiar=int(os.environ.get("TEMAS_LIMIAR", "8")),
             painel_token=os.environ.get("PAINEL_TOKEN", "").strip(),
             painel_hosts=os.environ.get("PAINEL_HOSTS", "").strip(),
+            painel_nostr_npubs=painel_nostr_npubs,
             painel_chat_max_por_hora=int(os.environ.get("PAINEL_CHAT_MAX_POR_HORA", "20")),
             painel_chat_espera_s=float(os.environ.get("PAINEL_CHAT_ESPERA_S", "120")),
             health_tolerance=int(os.environ.get("DLB_HEALTH_TOLERANCE", "28800")),

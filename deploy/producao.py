@@ -592,17 +592,28 @@ def modulo_7_validacao_http(tela: Tela, alvo: Alvo) -> None:
 
     base = f"http://{alvo.host}:{alvo.porta}"
     testes = [
-        ("/static/painel.css", {200}, "Assets estáticos respondendo"),
-        ("/app/", {200, 401}, "Observatório (/app/) ativo e protegido por login"),
+        ("/static/painel.css", {200}, "CSS unificado do Cockpit respondendo", False),
+        ("/static/painel.js", {200}, "JS do Cockpit e Auth Amber respondendo", False),
+        ("/api/auth/nostr/desafio", {200}, "Endpoint de desafio Nostr/Amber ativo", False),
+        ("/", {200, 401}, "Painel Operacional (/) ativo com CSP estrita", True),
+        ("/app/", {200, 401}, "Observatório (/app/) ativo e protegido por login", False),
     ]
-    for rota, aceitos, desc in testes:
+    for rota, aceitos, desc, checar_csp in testes:
         t0 = time.monotonic()
         codigo = 0
+        csp = ""
+        corpo = ""
         try:
             with urllib.request.urlopen(base + rota, timeout=8) as r:
                 codigo = r.status
+                csp = r.headers.get("Content-Security-Policy", "")
+                if checar_csp:
+                    corpo = r.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as err:
             codigo = err.code
+            csp = err.headers.get("Content-Security-Policy", "") if err.headers else ""
+            if checar_csp:
+                corpo = err.read().decode("utf-8", errors="replace")
         except Exception as exc:  # noqa: BLE001
             raise FalhaDeploy("Validação HTTP", f"Falha ao acessar {base}{rota}", str(exc)) from exc
 
@@ -611,6 +622,11 @@ def modulo_7_validacao_http(tela: Tela, alvo: Alvo) -> None:
                 "Validação HTTP",
                 f"{base}{rota} respondeu HTTP {codigo} (esperado: {sorted(aceitos)})",
             )
+        if checar_csp:
+            if "default-src 'none'" not in csp:
+                raise FalhaDeploy("Validação HTTP", f"{base}{rota} sem cabeçalho Content-Security-Policy esperado")
+            if " style=" in corpo.lower():
+                raise FalhaDeploy("Validação HTTP", f"{base}{rota} contém atributo style= inline proibido pela CSP")
         rotulo = "autenticação ativa (401)" if codigo == 401 else f"HTTP {codigo}"
         tela.ok(desc, rotulo, time.monotonic() - t0)
 

@@ -95,6 +95,44 @@ def tabela(cabecalho: list[str], linhas: list[list[object]], vazio: str = "—")
     return Raw(f"<table>\n<thead><tr>{th}</tr></thead>\n<tbody>\n{juntar(trs)}\n</tbody>\n</table>")
 
 
+def rolagem(conteudo: Raw) -> Raw:
+    """Envolve tabelas largas em um contêiner com rolagem horizontal segura."""
+    return substituir('<div class="rolagem">$conteudo</div>', conteudo=conteudo)
+
+
+def bento_card(
+    titulo: str,
+    corpo: Raw,
+    nota: Raw | str = "",
+    classe: str = "",
+    regiao: str = "",
+    trigger: str = "",
+) -> Raw:
+    """Cartão padronizado do Cockpit Operacional (`.bento-card` + `.card-head`)."""
+    classes = f"bento-card {classe}".strip() if classe else "bento-card"
+    attrs = [f'class="{escapar(classes)}"']
+    if regiao:
+        attrs.append(f'data-regiao="{escapar(regiao)}"')
+    if trigger:
+        attrs.append(f'data-trigger="{escapar(trigger)}"')
+    if isinstance(nota, Raw):
+        nota_html = nota
+    elif nota:
+        nota_html = substituir('<span class="card-note">$nota</span>', nota=nota)
+    else:
+        nota_html = Raw("")
+    return substituir(
+        '<section $attrs>\n'
+        '  <div class="card-head"><h3 class="card-title">$titulo</h3>$nota</div>\n'
+        '  $corpo\n'
+        '</section>',
+        attrs=Raw(" ".join(attrs)),
+        titulo=titulo,
+        nota=nota_html,
+        corpo=corpo,
+    )
+
+
 MENU = (
     ("/", "Painel"),
     ("/estado", "Estado"),
@@ -106,23 +144,29 @@ MENU = (
 )
 
 _PAGINA = """<!doctype html>
-<html lang=pt-BR>
-<meta charset=utf-8>
-<meta name=viewport content="width=device-width, initial-scale=1">
+<html lang="pt-BR" data-theme="system">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>$titulo · dlb</title>
-<link rel=stylesheet href="/static/painel.css">
+<link rel="stylesheet" href="/static/painel.css">
 <body>
-<header>
-  <strong>dlb</strong>
-  <nav>$menu</nav>
-  <a href="/app/" title="Abrir o Observatório interativo do acervo">Explorador</a>
-  <span class=vault title="$vault">$vault_curto</span>
+<header class="cockpit-topbar">
+  <a href="/" class="brand-lockup"><span class="brand-dot" aria-hidden="true"></span><strong>LINKBRAIN</strong><span class="brand-sub">/ OPERAÇÕES</span></a>
+  <nav class="cockpit-nav" aria-label="Navegação principal">$menu</nav>
+  <div class="topbar-right">
+    <button type="button" class="theme-toggle" id="btn-tema" aria-label="Alternar tema">Tema</button>
+    <a href="/app/" class="app-cta" title="Abrir o Observatório interativo do acervo">Explorador /app/ ↗</a>
+    <span class="vault vault-pill" title="$vault">$vault_curto</span>
+  </div>
 </header>
+$saude
 <main>
+<div class="cockpit-main">
 $faixa
 $corpo
+</div>
 </main>
-<footer>$rodape</footer>
+<footer class="cockpit-footer">$rodape</footer>
 <script src="/static/painel.js"></script>
 </body>
 </html>
@@ -134,8 +178,9 @@ def pagina(
     corpo: Raw,
     ativo: str = "/",
     vault: str = "",
-    rodape: str = "",
+    rodape: Raw | str = "",
     faixa: Raw | str = "",
+    saude: Raw | str = "",
 ) -> str:
     """Envelope de toda tela. `corpo` já vem montado por `substituir`.
 
@@ -163,6 +208,7 @@ def pagina(
         _PAGINA,
         titulo=titulo,
         menu=menu,
+        saude=saude,
         corpo=corpo,
         faixa=faixa,
         vault=vault_texto,

@@ -42,6 +42,8 @@ JavaScript: é menos rico que um tooltip desenhado, e é honesto sobre isso.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import itertools
+import threading
 
 from .render import Raw, escapar
 
@@ -50,6 +52,40 @@ ESPESSURA_MAX = 24      # px — barra nunca preenche a faixa inteira; a folga �
 PONTA = 4               # px — raio da ponta de dado
 VAO = 2                 # px — vão na cor da superfície entre marcas que se tocam
 FIO = 1                 # px — grade e eixo
+
+ESTADOS_VALIDOS = frozenset({"ok", "falha", "erro", "recusado", "rodando"})
+
+_TRAVA_IDS = threading.Lock()
+_IDS = itertools.count(1)
+
+
+def _uid(prefixo: str) -> str:
+    with _TRAVA_IDS:
+        n = next(_IDS)
+    return f"viz-{prefixo}-{n}"
+
+
+def _classe_estado(estado: str) -> str:
+    """Whitelist de classe de status (E10) — espelha `_selo` no painel."""
+    return estado if estado in ESTADOS_VALIDOS else "outro"
+
+
+def _gradiente(grad_id: str, horizontal: bool = False) -> str:
+    """Gradiente linear nominal via CSS custom properties com fallback para `--serie-1`."""
+    if horizontal:
+        x2, y2 = "100%", "0%"
+        c1 = "var(--series-nominal-bot, var(--serie-1))"
+        c2 = "var(--series-nominal-top, var(--serie-1))"
+    else:
+        x2, y2 = "0%", "100%"
+        c1 = "var(--series-nominal-top, var(--serie-1))"
+        c2 = "var(--series-nominal-bot, var(--serie-1))"
+    return (
+        f'<defs><linearGradient id="{grad_id}" x1="0%" y1="0%" x2="{x2}" y2="{y2}">'
+        f'<stop offset="0%" stop-color="{c1}"/>'
+        f'<stop offset="100%" stop-color="{c2}"/>'
+        f"</linearGradient></defs>"
+    )
 
 
 @dataclass
@@ -98,23 +134,29 @@ def barras(
     espessura = min(ESPESSURA_MAX, altura_faixa - 8)
     plot = largura - rotulo_largura - 52
     altura = len(fatias) * altura_faixa
+    uid = _uid("bar")
+    grad_id = f"{uid}-grad"
+    title_id = f"{uid}-title"
     linhas = []
     for i, f in enumerate(fatias):
         y = i * altura_faixa + (altura_faixa - espessura) / 2
         w = max(2.0, f.valor / maior * plot)
         meio = y + espessura / 2
         linhas.append(
-            f'<g><title>{_t(f.dica or f"{f.rotulo}: {f.valor:g}{sufixo}")}</title>'
+            f'<g class="viz-mark"><title>{_t(f.dica or f"{f.rotulo}: {f.valor:g}{sufixo}")}</title>'
             f'<text class="viz-rot" x="{rotulo_largura - 8}" y="{_num(meio)}" '
             f'text-anchor="end" dominant-baseline="central">{_t(f.rotulo)}</text>'
             f'<rect class="viz-barra" x="{rotulo_largura}" y="{_num(y)}" '
-            f'width="{_num(w)}" height="{espessura}" rx="{PONTA}"/>'
+            f'width="{_num(w)}" height="{espessura}" rx="{PONTA}" fill="url(#{grad_id})"/>'
             f'<text class="viz-val" x="{_num(rotulo_largura + w + 8)}" y="{_num(meio)}" '
             f'dominant-baseline="central">{f.valor:g}{_t(sufixo)}</text></g>'
         )
     return Raw(
         f'<svg class="viz" viewBox="0 0 {largura} {altura}" width="100%" '
-        f'height="{altura}" role="img" preserveAspectRatio="xMinYMin meet">'
+        f'height="{altura}" role="img" aria-labelledby="{title_id}" '
+        f'preserveAspectRatio="xMinYMin meet">'
+        f'<title id="{title_id}">Distribuição em {len(fatias)} itens</title>'
+        + _gradiente(grad_id, horizontal=True)
         + "".join(linhas)
         + "</svg>"
     )
@@ -141,6 +183,18 @@ def colunas(
     espessura = min(ESPESSURA_MAX, max(3.0, faixa - VAO))
     base = altura - 18
     idx_maior = max(range(len(fatias)), key=lambda i: fatias[i].valor)
+    uid = _uid("col")
+    grad_id = f"{uid}-grad"
+    title_id = f"{uid}-title"
+    # Duas linhas de grade horizontais discretas via <line class="viz-grade"> (nunca <rect> nem stroke=).
+    topo_plot = 14.0
+    alt_plot = max(1.0, base - topo_plot)
+    y_g1 = _num(topo_plot + alt_plot * 0.33)
+    y_g2 = _num(topo_plot + alt_plot * 0.66)
+    grade = (
+        f'<line class="viz-grade" x1="0" y1="{y_g1}" x2="{largura}" y2="{y_g1}"/>'
+        f'<line class="viz-grade" x1="0" y1="{y_g2}" x2="{largura}" y2="{y_g2}"/>'
+    )
     marcas = []
     for i, f in enumerate(fatias):
         h = 0 if not f.valor else max(2.0, f.valor / maior * (base - 14))
@@ -148,10 +202,10 @@ def colunas(
         y = base - h
         ultimo = destacar_ultimo and i == len(fatias) - 1
         marcas.append(
-            f'<g><title>{_t(f.dica or f"{f.rotulo}: {f.valor:g}")}</title>'
+            f'<g class="viz-mark"><title>{_t(f.dica or f"{f.rotulo}: {f.valor:g}")}</title>'
             f'<rect class="viz-barra{" viz-barra-viva" if ultimo else ""}" '
             f'x="{_num(x)}" y="{_num(y)}" width="{_num(espessura)}" '
-            f'height="{_num(h)}" rx="{PONTA}"/></g>'
+            f'height="{_num(h)}" rx="{PONTA}" fill="url(#{grad_id})"/></g>'
         )
         if i in (idx_maior, len(fatias) - 1) and f.valor:
             marcas.append(
@@ -166,7 +220,10 @@ def colunas(
     )
     return Raw(
         f'<svg class="viz" viewBox="0 0 {largura} {altura}" width="100%" '
-        f'height="{altura}" role="img" preserveAspectRatio="none">'
+        f'height="{altura}" role="img" aria-labelledby="{title_id}" preserveAspectRatio="none">'
+        f'<title id="{title_id}">Série temporal de {len(fatias)} períodos</title>'
+        + _gradiente(grad_id, horizontal=False)
+        + grade
         + "".join(marcas)
         + eixo
         + "</svg>"
@@ -186,6 +243,8 @@ def empilhada(fatias: list[Fatia], largura: int = 520, espessura: int = 22) -> R
     total = sum(f.valor for f in fatias)
     if not total:
         return vazio("acervo vazio")
+    uid = _uid("emp")
+    title_id = f"{uid}-title"
     x = 0.0
     pedacos = []
     for i, f in enumerate(fatias):
@@ -194,7 +253,7 @@ def empilhada(fatias: list[Fatia], largura: int = 520, espessura: int = 22) -> R
             continue
         w_visivel = max(2.0, w - (VAO if i < len(fatias) - 1 else 0))
         pedacos.append(
-            f'<g><title>{_t(f.dica or f"{f.rotulo}: {f.valor:g}")}</title>'
+            f'<g class="viz-mark"><title>{_t(f.dica or f"{f.rotulo}: {f.valor:g}")}</title>'
             f'<rect class="viz-ord viz-ord-{i + 1}" x="{_num(x)}" y="0" '
             f'width="{_num(w_visivel)}" height="{espessura}" '
             f'rx="{PONTA if i in (0, len(fatias) - 1) else 0}"/></g>'
@@ -202,7 +261,8 @@ def empilhada(fatias: list[Fatia], largura: int = 520, espessura: int = 22) -> R
         x += w
     return Raw(
         f'<svg class="viz" viewBox="0 0 {largura} {espessura}" width="100%" '
-        f'height="{espessura}" role="img" preserveAspectRatio="none">'
+        f'height="{espessura}" role="img" aria-labelledby="{title_id}" preserveAspectRatio="none">'
+        f'<title id="{title_id}">Distribuição ordinal da triagem</title>'
         + "".join(pedacos)
         + "</svg>"
     )
@@ -228,14 +288,20 @@ def medidor(feito: float, total: float, rotulo: str) -> Raw:
     de duas fatias.
     """
     pct = 0 if not total else feito / total * 100
+    uid = _uid("med")
+    grad_id = f"{uid}-grad"
+    title_id = f"{uid}-title"
+    largura_fill = max(2.0, min(200.0, pct * 2))
     return Raw(
         f'<div class="viz-medidor"><div class="viz-medidor-topo">'
         f'<span>{_t(rotulo)}</span><strong>{pct:.0f}%</strong></div>'
         f'<svg class="viz" viewBox="0 0 200 8" width="100%" height="8" role="img" '
-        f'preserveAspectRatio="none"><title>{_t(f"{rotulo}: {feito:g} de {total:g}")}</title>'
+        f'aria-labelledby="{title_id}" preserveAspectRatio="none">'
+        f'<title id="{title_id}">{_t(f"{rotulo}: {feito:g} de {total:g}")}</title>'
+        f"{_gradiente(grad_id, horizontal=True)}"
         f'<rect class="viz-trilho" x="0" y="0" width="200" height="8" rx="4"/>'
-        f'<rect class="viz-medidor-fill" x="0" y="0" width="{_num(max(2, pct * 2))}" '
-        f'height="8" rx="4"/></svg></div>'
+        f'<rect class="viz-medidor-fill" x="0" y="0" width="{_num(largura_fill)}" '
+        f'height="8" rx="4" fill="url(#{grad_id})"/></svg></div>'
     )
 
 
@@ -251,17 +317,21 @@ def faixa_status(estados: list[tuple[str, str]], largura: int = 520) -> Raw:
     """
     if not estados:
         return vazio("nenhuma execução registrada")
+    uid = _uid("st")
+    title_id = f"{uid}-title"
     faixa = largura / max(len(estados), 12)
     w = max(3.0, faixa - VAO)
     marcas = "".join(
-        f'<g><title>{_t(dica)}</title>'
-        f'<rect class="viz-st viz-st-{estado}" x="{_num(i * faixa)}" y="0" '
+        f'<g class="viz-mark"><title>{_t(dica)}</title>'
+        f'<rect class="viz-st viz-st-{_classe_estado(estado)}" x="{_num(i * faixa)}" y="0" '
         f'width="{_num(w)}" height="18" rx="2"/></g>'
         for i, (estado, dica) in enumerate(estados)
     )
     return Raw(
         f'<svg class="viz" viewBox="0 0 {largura} 18" width="100%" height="18" '
-        f'role="img" preserveAspectRatio="none">{marcas}</svg>'
+        f'role="img" aria-labelledby="{title_id}" preserveAspectRatio="none">'
+        f'<title id="{title_id}">Histórico de {len(estados)} execuções recentes</title>'
+        f"{marcas}</svg>"
     )
 
 
@@ -274,7 +344,7 @@ def legenda_status(contagem: dict[str, int]) -> Raw:
         "rodando": "em andamento",
     }
     itens = "".join(
-        f'<li><span class="viz-chip viz-st-{k}"></span>{_t(nomes.get(k, k))} '
+        f'<li><span class="viz-chip viz-st-{_classe_estado(k)}"></span>{_t(nomes.get(k, k))} '
         f"<strong>{v}</strong></li>"
         for k, v in contagem.items()
         if v

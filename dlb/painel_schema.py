@@ -46,6 +46,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dlb import nostr_auth
+
 CAMINHO_EXEMPLO = Path(__file__).resolve().parent.parent / ".env.example"
 
 
@@ -57,9 +59,9 @@ class Invalido(ValueError):
 class Campo:
     chave: str
     grupo: str
-    tipo: str                  # texto numero booleano escolha segredo lista pares hora emoji caminho
+    tipo: str                  # texto numero booleano escolha segredo lista pares hora emoji caminho npubs
     rotulo: str
-    onde_vale: str             # "python" | "agendador"
+    onde_vale: str             # "python" | "agendador" | "painel"
     ajuda: str = ""
     opcoes: tuple[str, ...] = ()
     minimo: float | None = None
@@ -164,6 +166,16 @@ def _v_caminho(campo: Campo, valor: str) -> str:
     return valor
 
 
+def _v_npubs(campo: Campo, valor: str) -> str:
+    if "\n" in valor or "\r" in valor:
+        raise Invalido(f"{campo.chave}: valor não pode ter quebra de linha.")
+    try:
+        itens = nostr_auth.normalizar_lista_npubs(valor)
+    except ValueError as exc:
+        raise Invalido(f"{campo.chave}: {exc}") from None
+    return ",".join(nostr_auth.codificar_npub(pk) for pk in itens)
+
+
 _VALIDADORES = {
     "texto": _v_texto,
     "numero": _v_numero,
@@ -175,6 +187,7 @@ _VALIDADORES = {
     "hora": _v_hora,
     "emoji": _v_emoji,
     "caminho": _v_caminho,
+    "npubs": _v_npubs,
 }
 
 
@@ -307,6 +320,9 @@ CONFIG_SCHEMA: tuple[Campo, ...] = (
     _c("PAINEL_TOKEN", "Painel", "segredo", "Token de acesso ao painel", "painel",
        "Vazio = sem autenticação, e o painel só sobe em 127.0.0.1. Preenchido, ele "
        "pede o token e guarda sessão em cookie. Vale ao reiniciar o painel."),
+    _c("PAINEL_NOSTR_NPUBS", "Painel", "npubs", "Chaves Nostr autorizadas (npub)", "painel",
+       "Lista separada por vírgula ou espaço de npub1... (Bech32) ou hex de 64 caracteres. "
+       "Permite entrar no painel via assinatura Nostr (NIP-07 / NIP-55). Nunca cole nsec."),
     # ---------------------------------------------------------------- Temas
     _c("TEMAS_LIMIAR", "Temas", "numero", "Links para 'tema maduro'", "python", minimo=2),
     _c("TEMAS_IGNORAR", "Temas", "lista", "Conceitos a ignorar", "python",

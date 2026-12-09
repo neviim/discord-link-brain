@@ -35,6 +35,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -312,6 +313,101 @@ def ultimo(state_dir: Path, comando: str) -> dict | None:
     """O run mais recente de um comando — o que o painel mostra como 'última vez'."""
     encontrados = listar(state_dir, limite=1, comando=comando)
     return encontrados[0] if encontrados else None
+
+
+_TRAVA_INDICE = threading.Lock()
+_CACHE_INDICE: dict[str, dict] = {}
+
+
+def _sig_summary(diretorio: Path) -> tuple[int, int] | None:
+    try:
+        st = (diretorio / "summary.json").stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def indice(state_dir: Path, limite: int | None = None) -> dict:
+    """Últimos runs por comando e lista ordenada (mais recente primeiro) numa varredura.
+
+    Memorizado pelo `(mtime_ns, ino)` do diretório `runs/` — ZERO TTL.
+    Se o diretório não existir, mudar ou algum run aberto (`status == "rodando"`)
+    ou o run mais recente tiver seu `summary.json` alterado, invalida na hora.
+    """
+    raiz = Path(state_dir) / "runs"
+    chave = os.path.abspath(str(raiz))
+    try:
+        st = raiz.stat()
+    except OSError:
+        with _TRAVA_INDICE:
+            _CACHE_INDICE.pop(chave, None)
+        return {"runs": [], "ultimos": {}, "versao": "0-0"}
+
+    sig_dir = (st.st_mtime_ns, st.st_ino)
+
+    with _TRAVA_INDICE:
+        cached = _CACHE_INDICE.get(chave)
+        if cached is not None and cached["sig_dir"] == sig_dir:
+            # Verifica se algum run aberto (rodando) ou o mais recente atualizou summary.json
+            mudou = False
+            for path_dir, sig_antiga in cached["monitorados"]:
+                if _sig_summary(path_dir) != sig_antiga:
+                    mudou = True
+                    break
+            if not mudou:
+                todos = cached["runs"]
+                recorte = list(todos[:limite]) if limite is not None else list(todos)
+                return {
+                    "runs": recorte,
+                    "ultimos": dict(cached["ultimos"]),
+                    "versao": cached["versao"],
+                }
+
+    # Varredura única de runs/
+    try:
+        nomes = sorted(
+            (p for p in raiz.iterdir() if p.is_dir()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+    except OSError:
+        with _TRAVA_INDICE:
+            _CACHE_INDICE.pop(chave, None)
+        return {"runs": [], "ultimos": {}, "versao": "0-0"}
+
+    todos: list[dict] = []
+    ultimos: dict[str, dict] = {}
+    monitorados: list[tuple[Path, tuple[int, int] | None]] = []
+    maior_summary_mtime = 0
+
+    for idx_pos, d in enumerate(nomes):
+        sig_sum = _sig_summary(d)
+        dados = ler(d)
+        if dados is None:
+            if idx_pos == 0:
+                monitorados.append((d, sig_sum))
+            continue
+        if sig_sum is not None and sig_sum[0] > maior_summary_mtime:
+            maior_summary_mtime = sig_sum[0]
+        todos.append(dados)
+        cmd = dados.get("comando")
+        if isinstance(cmd, str) and cmd and cmd not in ultimos:
+            ultimos[cmd] = dados
+        if idx_pos == 0 or dados.get("status") == "rodando":
+            monitorados.append((d, sig_sum))
+
+    versao = f"{sig_dir[0]}-{len(todos)}-{maior_summary_mtime}"
+    with _TRAVA_INDICE:
+        _CACHE_INDICE[chave] = {
+            "sig_dir": sig_dir,
+            "monitorados": monitorados,
+            "runs": todos,
+            "ultimos": ultimos,
+            "versao": versao,
+        }
+
+    recorte = list(todos[:limite]) if limite is not None else list(todos)
+    return {"runs": recorte, "ultimos": dict(ultimos), "versao": versao}
 
 
 # ------------------------------------------------------------------------ lock

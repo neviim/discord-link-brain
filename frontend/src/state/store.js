@@ -52,10 +52,21 @@ const URL_PATCH_KEYS = [
   "onlyCandidates",
 ];
 
+function resolverTema(valor) {
+  if (valor === "light" || valor === "dark") return valor;
+  if (valor === "system") {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    }
+    return "dark";
+  }
+  return "dark";
+}
+
 function lerTemaInicial() {
   if (typeof localStorage === "undefined") return "dark";
   try {
-    return localStorage.getItem("dlb_theme") || "dark";
+    return resolverTema(localStorage.getItem("dlb_theme"));
   } catch {
     return "dark";
   }
@@ -174,6 +185,9 @@ export function criarStore() {
     const mudouFiltro =
       !("visibleCount" in patch) && FILTER_RESET_KEYS.some((k) => k in patch);
     Object.assign(state, patch);
+    if ("theme" in patch) {
+      state.theme = resolverTema(patch.theme);
+    }
     if (mudouFiltro) {
       state.visibleCount = DEFAULT_VISIBLE_COUNT;
     }

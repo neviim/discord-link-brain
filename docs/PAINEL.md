@@ -560,3 +560,27 @@ navegador. Aba em segundo plano não recarrega.
 | `.state/locks/canais.{lock,json}` | lock de `sync`/`backfill` e quem está com ele |
 | `.state/heartbeat`, `.state/heartbeat-responder` | idade do último ciclo bem-sucedido |
 | `.state/<canal>.json` | cursor por canal, lido pelo painel via `Store` |
+
+## Cockpit Operacional Unificado e Autenticação Amber Nostr
+
+Todas as 8 telas SSR (`/`, `/estado`, `/execucoes`, `/agenda`, `/acervo`, `/chat`, `/config` e `/login`) compartilham o mesmo design system (*Obsidian Telemetry* escuro + *Studio Paper* claro + fallback *Sistema*), sincronizado via `localStorage` (`dlb_theme`) com o Observatório (`/app/`), mantendo zero dependências externas e CSP estrita sem atributos `style=` ou handlers inline.
+
+### Atualização parcial em tempo real (SSE + Fragmentos)
+
+- `/api/ao-vivo` publica um pulso compartilhado no servidor com `versoes` por domínio (`acervo`, `runs`, `lock`, `env`, `hb`).
+- Quando uma versão muda, `dlb/static/painel.js` consulta `GET /api/painel/fragmentos?r=...` (com `ETag`/`If-None-Match` e `304`) e atualiza apenas as regiões `[data-regiao]` alteradas sem recarregar a página nem derrubar o SSE.
+- `/static/*` responde com `ETag` e `Cache-Control: no-cache` (`304`), enquanto `/` e `/api/*` mantêm `Cache-Control: no-store`.
+
+### Autenticação por Amber / Nostr (`PAINEL_NOSTR_NPUBS`)
+
+Além do `PAINEL_TOKEN` clássico, o painel aceita login criptográfico via Nostr sem nenhuma biblioteca externa (`dlb/nostr_auth.py` implementa verificação BIP-340 Schnorr sobre `secp256k1` e decodificação Bech32 `npub1...` em Python puro):
+
+1. Configure sua(s) chave(s) pública(s) no `.env` (**nunca** coloque chave privada `nsec`):
+   ```bash
+   PAINEL_NOSTR_NPUBS=npub1sua_chave_publica_aqui
+   ```
+2. Na tela de login (`/login`), escolha uma das opções:
+   - **Amber (Android · NIP-55):** abre `nostrsigner:` com um desafio `kind 22242` de uso único (TTL 5 min) e retorna autenticado via `/entrar/amber?event=...`.
+   - **Extensão Nostr no navegador (NIP-07):** assina o desafio diretamente via `window.nostr.signEvent` e envia para `POST /api/auth/nostr/entrar`.
+   - **Fluxo manual (Desktop → Celular):** gera o JSON do desafio para assinar no Amber e colar de volta no formulário.
+   - **Token clássico (`PAINEL_TOKEN`):** permanece ativo em paralelo como fallback.

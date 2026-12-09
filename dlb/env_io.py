@@ -29,6 +29,7 @@ do valor.
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -101,6 +102,47 @@ def ler(caminho: Path) -> dict[str, str]:
         if linha.e_atribuicao and linha.chave not in valores:
             valores[linha.chave] = linha.valor
     return valores
+
+
+_TRAVA_MEMO = threading.Lock()
+_CACHE_LER: dict[str, tuple[tuple[int, int, int], tuple[tuple[str, str], ...]]] = {}
+
+
+def assinatura(caminho: Path) -> str:
+    """Assinatura de disco `(mtime_ns, size, ino)` do `.env`, ou `'ausente'`."""
+    try:
+        st = Path(caminho).stat()
+    except OSError:
+        return "ausente"
+    return f"{st.st_mtime_ns}:{st.st_size}:{st.st_ino}"
+
+
+def ler_memo(caminho: Path) -> dict[str, str]:
+    """Como `ler`, mas memorizado por `(mtime_ns, size, ino)` — ZERO TTL.
+
+    Devolve cópia nova a cada chamada para o chamador não poder mutar o cache.
+    Salvar o `.env` (`os.replace`) muda `ino` e `mtime_ns`, invalidando na hora.
+    """
+    p = Path(caminho)
+    chave = os.path.abspath(str(p))
+    try:
+        st = p.stat()
+    except OSError:
+        with _TRAVA_MEMO:
+            _CACHE_LER.pop(chave, None)
+        return {}
+
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    with _TRAVA_MEMO:
+        cached = _CACHE_LER.get(chave)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+
+    valores = ler(p)
+    imutavel = tuple(valores.items())
+    with _TRAVA_MEMO:
+        _CACHE_LER[chave] = (sig, imutavel)
+    return dict(imutavel)
 
 
 def ambiente_limpo(caminho: Path) -> dict[str, str]:
@@ -249,6 +291,8 @@ def escrever(caminho: Path, valores: dict[str, str], backup: bool = True) -> Res
     temporario.write_text(texto, encoding="utf-8")
     os.chmod(temporario, 0o600)
     os.replace(temporario, caminho)
+    with _TRAVA_MEMO:
+        _CACHE_LER.pop(os.path.abspath(str(caminho)), None)
     return resultado
 
 
@@ -267,6 +311,8 @@ def restaurar(caminho: Path) -> bool:
     temporario.write_bytes(dados)
     os.chmod(temporario, 0o600)
     os.replace(temporario, caminho)
+    with _TRAVA_MEMO:
+        _CACHE_LER.pop(os.path.abspath(str(caminho)), None)
     return True
 
 

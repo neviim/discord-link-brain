@@ -23,6 +23,7 @@ não antes, para não haver uma janela em que exista botão e não exista guarda
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -33,6 +34,7 @@ import socket
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -53,10 +55,25 @@ from . import (
     svg,
     temas as temas_mod,
 )
+try:
+    from . import nostr_auth
+except ImportError:  # pragma: no cover — módulo opcional criado em paralelo (Frente A)
+    nostr_auth = None  # type: ignore[assignment]
 from .acervo import Acervo, filtrar, resumo
 from .config import Config, ConfigError
 from .models import AREAS, CATEGORIAS, TRIAGENS
-from .render import Raw, escapar, juntar, lista, pagina, substituir, tabela
+from .render import Raw, bento_card, escapar, juntar, lista, pagina, rolagem, substituir, tabela
+
+
+def _modulo_nostr():
+    global nostr_auth
+    if nostr_auth is None:
+        try:
+            from . import nostr_auth as _mod
+            nostr_auth = _mod
+        except ImportError:
+            return None
+    return nostr_auth
 
 ESTATICOS = Path(__file__).parent / "static"
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -190,6 +207,13 @@ def _idade(caminho: Path) -> float | None:
         return None
 
 
+def _mtime_ns(caminho: Path) -> int:
+    try:
+        return caminho.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def _humano(segundos: float | None) -> str:
     if segundos is None:
         return "nunca"
@@ -202,18 +226,42 @@ def _humano(segundos: float | None) -> str:
     return f"{int(segundos // 86400)} d"
 
 
-class Estado:
-    """Tudo que o painel mostra, lido do disco a cada requisição.
+@dataclass
+class Instantaneo:
+    """Fotografia consistente de uma requisição: cada fonte em disco é lida uma vez."""
 
-    Sem cache além do memo do acervo: o valor do painel é dizer a verdade agora.
-    Um cache de cinco segundos economizaria leitura de uns poucos JSON e criaria
-    a classe de bug em que a tela discorda do disco.
+    entradas: list
+    leitura: dict
+    versao_tupla: tuple[int, int]
+    versao_acervo: str
+    resumo_acervo: dict
+    heartbeats: dict
+    indice_runs: dict
+    lock: dict | None
+    env: dict[str, str]
+    cursores: list[dict]
+
+
+class Estado:
+    """Tudo que o painel mostra, lido do disco sob demanda e memorizado por assinatura.
+
+    Nenhuma memorização usa TTL: toda entrada é chaveada por assinatura de disco
+    (`(mtime_ns, size, ino)` ou `mtime_ns` do diretório `runs/`), garantindo
+    invalidação instantânea assim que o arquivo muda.
     """
+
+    PULSO_JANELA_S = 2.0
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.acervo = Acervo(cfg.vault_path)
         self._trava = threading.Lock()
+        self._trava_pulso = threading.Lock()
+        self._ultimo_pulso: dict | None = None
+        self._ultimo_pulso_em: float = 0.0
+        self._resumo_versao: tuple[int, int] | None = None
+        self._resumo_cache: dict | None = None
+
         # O chat reusa o memo do acervo: perguntar não relê 77 arquivos se nada
         # mudou, e a resposta sai do mesmo dado que a tela do acervo mostra.
         self.chat = chat_mod.Chat(cfg, self.links)
@@ -243,9 +291,23 @@ class Estado:
         # para um painel de um usuário.
         self.sessoes: set[str] = set()
 
+        mod_nostr = _modulo_nostr()
+        self.desafios_nostr = mod_nostr.GerenciadorDesafios() if mod_nostr is not None else None
+
+    def _garantir_desafios_nostr(self):
+        if self.desafios_nostr is None:
+            mod_nostr = _modulo_nostr()
+            if mod_nostr is not None:
+                self.desafios_nostr = mod_nostr.GerenciadorDesafios()
+        return self.desafios_nostr
+
+    @property
+    def nostr_habilitado(self) -> bool:
+        return bool(getattr(self.cfg, "painel_nostr_npubs", ()))
+
     @property
     def exige_token(self) -> bool:
-        return bool(self.cfg.painel_token)
+        return bool(self.cfg.painel_token or getattr(self.cfg, "painel_nostr_npubs", ()))
 
     def hosts_aceitos(self, endereco_de_bind: str = "") -> set[str]:
         """Nomes que este painel responde. Fora deles, 421.
@@ -277,13 +339,55 @@ class Estado:
         `hmac.compare_digest` porque comparar segredo com `==` vaza o tamanho do
         prefixo comum pelo tempo de resposta. É barato de fazer certo.
         """
-        if not self.exige_token:
+        if not self.cfg.painel_token:
             return None
         if not hmac.compare_digest(token or "", self.cfg.painel_token):
             return None
         sessao = secrets.token_urlsafe(32)
         self.sessoes.add(sessao)
         return sessao
+
+    def criar_desafio_nostr(self, host: str = "") -> dict | None:
+        """Gera um desafio Nostr de uso único (NIP-98/NIP-55/NIP-07)."""
+        desafios = self._garantir_desafios_nostr()
+        if desafios is None:
+            return None
+        return desafios.criar(host=host)
+
+    def entrar_nostr(self, evento: dict, host: str = "") -> tuple[str | None, str, str]:
+        """Valida evento assinado Nostr contra `PAINEL_NOSTR_NPUBS` e abre sessão."""
+        npubs = getattr(self.cfg, "painel_nostr_npubs", ())
+        if not npubs:
+            return (
+                None,
+                "",
+                "Autenticação Nostr/Amber não está configurada (defina PAINEL_NOSTR_NPUBS no .env).",
+            )
+        mod = _modulo_nostr()
+        desafios = self._garantir_desafios_nostr()
+        if mod is None or desafios is None:
+            return None, "", "Módulo nostr_auth indisponível neste servidor."
+
+        res = desafios.validar_e_consumir(evento, npubs, host_esperado=host)
+        if isinstance(res, tuple):
+            if len(res) == 3:
+                ok, pubkey, motivo = bool(res[0]), str(res[1] or ""), str(res[2] or "")
+            else:
+                ok = bool(res[0])
+                segundo = str(res[1] or "") if len(res) > 1 else ""
+                pubkey, motivo = (segundo, "") if ok else ("", segundo)
+        else:
+            ok = bool(getattr(res, "ok", False))
+            pubkey = str(getattr(res, "pubkey", "") or "")
+            motivo = str(getattr(res, "motivo", "") or getattr(res, "erro", "") or "")
+
+        if not ok:
+            return None, "", motivo or "Assinatura Nostr recusada."
+
+        sessao = secrets.token_urlsafe(32)
+        self.sessoes.add(sessao)
+        npub = pubkey if pubkey.startswith("npub1") else mod.codificar_npub(pubkey)
+        return sessao, npub, ""
 
     def sessao_valida(self, cookie: str) -> bool:
         return any(hmac.compare_digest(cookie or "", s) for s in self.sessoes)
@@ -294,6 +398,24 @@ class Estado:
     def links(self):
         with self._trava:
             return self.acervo.links()
+
+    def _links_e_leitura(self) -> tuple[list, dict]:
+        with self._trava:
+            entradas = self.acervo.links()
+            leitura = dict(vars(self.acervo.ultima))
+        return entradas, leitura
+
+    def resumo_de(self, entradas: list, versao_tupla: tuple[int, int] | None = None) -> dict:
+        """Resumo do acervo memorizado pela versão `(n, max_mtime_ns)` — ZERO TTL."""
+        v = versao_tupla if versao_tupla is not None else painel_dados.versao(entradas)
+        with self._trava:
+            if self._resumo_versao == v and self._resumo_cache is not None:
+                return self._resumo_cache
+        calc = resumo(entradas)
+        with self._trava:
+            self._resumo_versao = v
+            self._resumo_cache = calc
+        return calc
 
     def heartbeats(self) -> dict:
         state = Path(self.cfg.state_dir)
@@ -326,19 +448,48 @@ class Estado:
             )
         return saida
 
-    def execucoes(self, limite: int | None = 30, comando: str | None = None) -> list[dict]:
-        return journal.listar(self.cfg.state_dir, limite=limite, comando=comando)
+    def execucoes(
+        self,
+        limite: int | None = 30,
+        comando: str | None = None,
+        idx: dict | None = None,
+    ) -> list[dict]:
+        fonte = idx if idx is not None else journal.indice(self.cfg.state_dir)
+        runs = fonte["runs"]
+        if comando is not None:
+            runs = [r for r in runs if r.get("comando") == comando]
+        return list(runs[:limite]) if limite is not None else list(runs)
 
     # Os quatro comandos do ciclo do agendador. O painel mostra "última vez" de
     # cada um porque três deles não escrevem heartbeat nenhum — sem isto, um
     # backfill que falha todo dia falharia em silêncio.
     CICLO = ("sync", "backfill", "sintese", "ressurgir")
 
-    def ultimos(self) -> dict:
-        return {cmd: journal.ultimo(self.cfg.state_dir, cmd) for cmd in self.CICLO}
+    def ultimos(self, idx: dict | None = None) -> dict:
+        fonte = idx if idx is not None else journal.indice(self.cfg.state_dir)
+        ult = fonte["ultimos"]
+        return {cmd: ult.get(cmd) for cmd in self.CICLO}
 
     def lock(self) -> dict | None:
         return journal.dono(self.cfg.state_dir, "canais")
+
+    def instantaneo(self) -> Instantaneo:
+        """Captura única por requisição: evita listagens repetidas de `runs/` e `.env`."""
+        entradas, leitura = self._links_e_leitura()
+        v_tupla = painel_dados.versao(entradas)
+        v_str = f"{v_tupla[0]}-{v_tupla[1]}"
+        return Instantaneo(
+            entradas=entradas,
+            leitura=leitura,
+            versao_tupla=v_tupla,
+            versao_acervo=v_str,
+            resumo_acervo=self.resumo_de(entradas, v_tupla),
+            heartbeats=self.heartbeats(),
+            indice_runs=journal.indice(self.cfg.state_dir),
+            lock=self.lock(),
+            env=env_io.ler_memo(self.cfg.env_path),
+            cursores=self.cursores(),
+        )
 
     def agenda(self) -> dict:
         """A grade, com as duas colunas: o que o `.env` diz e o que o container tem.
@@ -347,7 +498,7 @@ class Estado:
         discordar — e quem manda é o container. Mostrar só o arquivo seria o
         painel mentir sobre a grade, que é o risco número 1 desta tela.
         """
-        do_arquivo = env_io.ler(self.cfg.env_path)
+        do_arquivo = env_io.ler_memo(self.cfg.env_path)
         inspecao = compose.inspecionar()
         ativo, fonte = compose.ambiente_ativo(do_arquivo, inspecao)
         dados = agenda.visao(ativo)
@@ -364,24 +515,23 @@ class Estado:
         )
         return dados
 
-    def visao_geral(self) -> dict:
-        entradas = self.links()
-        bat = self.heartbeats()
+    def visao_geral(self, snap: Instantaneo | None = None) -> dict:
+        s = snap if snap is not None else self.instantaneo()
         return {
             "gerado_em": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "vault": str(self.cfg.vault_path),
             "state_dir": str(self.cfg.state_dir),
-            "heartbeats": bat,
+            "heartbeats": s.heartbeats,
             "tolerancia_s": {
                 "sync": self.cfg.health_tolerance,
                 "responder": self.cfg.responder_health_tolerance,
             },
-            "acervo": resumo(entradas),
-            "leitura": vars(self.acervo.ultima),
-            "cursores": self.cursores(),
-            "ultimas_execucoes": self.execucoes(limite=10),
-            "ultimos": self.ultimos(),
-            "lock": self.lock(),
+            "acervo": s.resumo_acervo,
+            "leitura": s.leitura,
+            "cursores": s.cursores,
+            "ultimas_execucoes": self.execucoes(limite=10, idx=s.indice_runs),
+            "ultimos": self.ultimos(idx=s.indice_runs),
+            "lock": s.lock,
         }
 
     def config(self) -> dict:
@@ -392,7 +542,7 @@ class Estado:
         cosmético: `restart` não relê o `.env`, então sem esta lista você teria
         de adivinhar se o valor que digitou está valendo.
         """
-        do_arquivo = env_io.ler(self.cfg.env_path)
+        do_arquivo = env_io.ler_memo(self.cfg.env_path)
         inspecao = compose.inspecionar()
         no_container = (inspecao or {}).get("env")
         # Chave que só o painel lê não entra na comparação com o container:
@@ -426,7 +576,7 @@ class Estado:
             "tem_backup": bool(env_io.tem_backup(self.cfg.env_path)),
         }
 
-    def diagnostico_config(self) -> list[dict]:
+    def diagnostico_config(self, do_arquivo: dict[str, str] | None = None) -> list[dict]:
         """O que impede este painel de servir para algo, lido do disco agora.
 
         Existe porque o painel **abre** com configuração incompleta (é o editor
@@ -448,16 +598,16 @@ class Estado:
            por caminho errado é idêntico a vazio por acervo novo. Sem esta faixa,
            a única saída seria desconfiar.
 
-        Lê o arquivo a cada chamada, como todo o resto do painel: um cache aqui
-        deixaria a faixa acusando falta de token depois de o token ser salvo.
+        Usa `env_io.ler_memo` (chaveado por `(mtime_ns, size, ino)`): invalida
+        instantaneamente assim que o `.env` é salvo.
         """
         faixas: list[dict] = []
 
-        do_arquivo = env_io.ler(self.cfg.env_path)
+        lido = do_arquivo if do_arquivo is not None else env_io.ler_memo(self.cfg.env_path)
         faltam = [
             campo.chave
             for campo in painel_schema.CONFIG_SCHEMA
-            if campo.obrigatorio and not (do_arquivo.get(campo.chave) or "").strip()
+            if campo.obrigatorio and not (lido.get(campo.chave) or "").strip()
         ]
         if faltam:
             # Arquivo inexistente e arquivo incompleto pedem passos diferentes, e o
@@ -521,40 +671,39 @@ class Estado:
         aviso, self.ultimo_aviso = self.ultimo_aviso, Raw("")
         return aviso
 
-    def dashboard(self) -> dict:
+    def dashboard(self, snap: Instantaneo | None = None) -> dict:
         """Tudo que o dashboard mostra, num dicionário — a tela e a API leem o mesmo.
 
         Uma fonte para as duas saídas: se a API e o HTML calculassem separado,
         divergiriam no dia em que alguém mexesse num só.
         """
-        entradas = self.links()
-        agregado = self.agregado.de(entradas, tz=self.cfg.timezone)
-        cursores = self.cursores()
-        ultimos = self.ultimos()
+        s = snap if snap is not None else self.instantaneo()
+        agregado = self.agregado.de(s.entradas, tz=self.cfg.timezone)
+        ultimos = self.ultimos(idx=s.indice_runs)
         visao = {
             "gerado_em": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "vault": str(self.cfg.vault_path),
-            "heartbeats": self.heartbeats(),
+            "heartbeats": s.heartbeats,
             "tolerancia_s": {
                 "sync": self.cfg.health_tolerance,
                 "responder": self.cfg.responder_health_tolerance,
             },
-            "acervo": resumo(entradas),
-            "cursores": cursores,
-            "ultimas_execucoes": self.execucoes(limite=24),
+            "acervo": s.resumo_acervo,
+            "cursores": s.cursores,
+            "ultimas_execucoes": self.execucoes(limite=24, idx=s.indice_runs),
             "ultimos": ultimos,
-            "lock": self.lock(),
+            "lock": s.lock,
         }
         visao["alertas"] = [a.como_dict() for a in gestor.avaliar(visao)]
         visao["agregado"] = agregado
-        visao["pendencias"] = painel_dados.pendencias(agregado, cursores, ultimos)
-        visao["leitura"] = vars(self.acervo.ultima)
+        visao["pendencias"] = painel_dados.pendencias(agregado, s.cursores, ultimos)
+        visao["leitura"] = s.leitura
         visao["custo"] = self.agregado.estatisticas()
         visao["painel_de_pe_s"] = round(time.time() - self.subiu_em)
-        visao["agenda"] = self._agenda_curta()
+        visao["agenda"] = self._agenda_curta(do_arquivo=s.env)
         return visao
 
-    def _agenda_curta(self) -> dict:
+    def _agenda_curta(self, do_arquivo: dict[str, str] | None = None) -> dict:
         """Só o que o dashboard precisa da agenda: modo e próximo disparo.
 
         Não chama `docker inspect` — aqui o dado vem do arquivo. O `docker inspect`
@@ -562,9 +711,9 @@ class Estado:
         sobre exatidão; num dashboard que atualiza sozinho, seria um subprocess por
         tick.
         """
-        do_arquivo = env_io.ler(self.cfg.env_path)
-        modo = agenda.modo_de(do_arquivo)
-        proximo = agenda.proximo(do_arquivo, datetime.now(agenda.fuso(do_arquivo)))
+        lido = do_arquivo if do_arquivo is not None else env_io.ler_memo(self.cfg.env_path)
+        modo = agenda.modo_de(lido)
+        proximo = agenda.proximo(lido, datetime.now(agenda.fuso(lido)))
         return {
             "modo": modo.nome,
             "detalhe": modo.detalhe,
@@ -578,13 +727,75 @@ class Estado:
         quantos, mtime = painel_dados.versao(entradas)
         return f"{quantos}-{mtime}"
 
-    def com_alertas(self) -> dict:
+    def _assinatura_hb(self, bat: dict) -> str:
+        state = Path(self.cfg.state_dir)
+        m_sync = _mtime_ns(state / "heartbeat")
+        m_resp = _mtime_ns(state / "heartbeat-responder")
+        t_sync = _tom_heartbeat(bat["sync"], self.cfg.health_tolerance)
+        t_resp = _tom_heartbeat(bat["responder"], self.cfg.responder_health_tolerance)
+        return f"{m_sync}:{t_sync}:{m_resp}:{t_resp}"
+
+    def versoes_dominio(self, snap: Instantaneo | None = None) -> dict[str, str]:
+        """Versões por domínio (`acervo`, `runs`, `lock`, `env`, `hb`) para SSE parcial."""
+        if snap is not None:
+            versao_acervo = snap.versao_acervo
+            runs_v = snap.indice_runs["versao"]
+            lock_cmd = (snap.lock or {}).get("comando") or ""
+            bat = snap.heartbeats
+        else:
+            versao_acervo = self.versao_do_acervo()
+            runs_v = journal.indice(self.cfg.state_dir)["versao"]
+            lock_cmd = (self.lock() or {}).get("comando") or ""
+            bat = self.heartbeats()
+        return {
+            "acervo": versao_acervo,
+            "runs": runs_v,
+            "lock": lock_cmd,
+            "env": env_io.assinatura(self.cfg.env_path),
+            "hb": self._assinatura_hb(bat),
+        }
+
+    def pulso(self, forcar: bool = False) -> dict:
+        """Pulso SSE compartilhado sob `threading.Lock` entre clientes simultâneos."""
+        with self._trava_pulso:
+            agora = time.monotonic()
+            if (
+                not forcar
+                and self._ultimo_pulso is not None
+                and (agora - self._ultimo_pulso_em) < self.PULSO_JANELA_S
+            ):
+                return dict(self._ultimo_pulso)
+
+            versao_acervo = self.versao_do_acervo()
+            idx = journal.indice(self.cfg.state_dir)
+            bat = self.heartbeats()
+            lock_cmd = (self.lock() or {}).get("comando")
+            versoes = {
+                "acervo": versao_acervo,
+                "runs": idx["versao"],
+                "lock": lock_cmd or "",
+                "env": env_io.assinatura(self.cfg.env_path),
+                "hb": self._assinatura_hb(bat),
+            }
+            dados = {
+                "versao": versao_acervo,
+                "hb_sync": bat["sync"],
+                "hb_responder": bat["responder"],
+                "lock": lock_cmd,
+                "chat_ocupado": self.chat.ocupado,
+                "versoes": versoes,
+            }
+            self._ultimo_pulso = dados
+            self._ultimo_pulso_em = agora
+            return dict(dados)
+
+    def com_alertas(self, snap: Instantaneo | None = None) -> dict:
         """A visão mais o que as oito regras do gestor concluíram sobre ela.
 
         As regras são função pura sobre este dicionário — recebem exatamente o que
         a tela recebe, e por isso podem ser testadas fabricando estado.
         """
-        visao = self.visao_geral()
+        visao = self.visao_geral(snap=snap)
         visao["alertas"] = [a.como_dict() for a in gestor.avaliar(visao)]
         return visao
 
@@ -592,10 +803,34 @@ class Estado:
 # ------------------------------------------------------------------------ HTML
 
 
-_CARTAO = """<article class="cartao $tom">
-  <h3>$titulo</h3>
-  <p class=numero>$valor</p>
-  <p class=detalhe>$detalhe</p>
+REGIOES_DASHBOARD = (
+    "saude-faixa",
+    "atencao",
+    "status",
+    "ritmo",
+    "triagem",
+    "categorias",
+    "dominios",
+    "execucoes",
+    "pendencias",
+)
+
+REGIOES_CORPO_DASHBOARD = (
+    "atencao",
+    "status",
+    "ritmo",
+    "triagem",
+    "categorias",
+    "dominios",
+    "execucoes",
+    "pendencias",
+)
+
+
+_CARTAO = """<article class="sub-kpi cartao $tom">
+  <span class="sub-kpi-label">$titulo</span>
+  <span class="sub-kpi-val numero">$valor</span>
+  <span class="sub-kpi-det detalhe">$detalhe</span>
 </article>"""
 
 
@@ -603,48 +838,169 @@ def _cartao(titulo: str, valor: object, detalhe: str = "", tom: str = "") -> Raw
     return substituir(_CARTAO, titulo=titulo, valor=valor, detalhe=detalhe, tom=tom)
 
 
-_ALERTA = """<article class="faixa faixa-$nivel">
-  <h3>$titulo</h3>
-  <p class=evidencia>$evidencia</p>
-  <p class=acao>$acao</p>
+_ALERTA = """<article class="gestor-bar nivel-$nivel faixa faixa-$nivel">
+  <div class="gestor-copy">
+    <div class="gestor-head">
+      <h3 class="gestor-titulo">$titulo</h3>
+    </div>
+    <p class="gestor-evidencia evidencia">$evidencia</p>
+    <p class="gestor-acao acao">$acao</p>
+  </div>
 </article>"""
 
 
-def _alertas(lista: list[dict]) -> Raw:
+def _cta_alerta(alerta: dict) -> tuple[str, str]:
+    chave = str(alerta.get("chave") or "")
+    if "triagem" in chave or "inbox" in chave:
+        return "/acervo?triagem=inbox", "Abrir triagem"
+    if "backfill" in chave or "agenda" in chave:
+        return "/agenda", "Ver agenda"
+    if "run" in chave or "falha" in chave:
+        return "/execucoes", "Ver execuções"
+    return "/estado", "Ver estado"
+
+
+def _alertas(lista_alertas: list[dict], com_cta: bool = False) -> Raw:
     """Os alertas do gestor, mais grave primeiro.
 
     Silêncio é resposta: quando nada pede ação, a tela diz isso em uma linha em
     vez de mostrar oito verdinhos. Painel que sempre tem o que mostrar ensina a
     não olhar.
     """
-    pedem_acao = [a for a in lista if a["nivel"] in {"alerta", "atencao"}]
-    if not lista:
+    pedem_acao = [a for a in lista_alertas if a["nivel"] in {"alerta", "atencao"}]
+    if not lista_alertas:
+        if com_cta:
+            return Raw(
+                '<div class="gestor-bar nivel-ok faixa faixa-info">'
+                '<div class="gestor-copy">'
+                '<div class="gestor-head"><span class="gestor-kicker">GESTOR</span>'
+                '<h2 class="gestor-titulo">Tudo sob controle</h2></div>'
+                '<p class="gestor-evidencia">Nada pedindo atenção — as oito regras do gestor passaram.</p>'
+                '</div>'
+                '<a href="/estado" class="gestor-cta">Ver estado →</a>'
+                "</div>"
+            )
         return Raw('<p class=quieto>Nada pedindo atenção — as oito regras do gestor passaram.</p>')
+
     cabecalho = (
         Raw("")
         if pedem_acao
         else Raw('<p class=quieto>Nada quebrado. O que segue é trabalho disponível, não problema.</p>')
     )
-    return juntar(
-        [cabecalho]
-        + [
-            substituir(
-                _ALERTA,
-                nivel=a["nivel"],
-                titulo=a["titulo"],
-                evidencia=a["evidencia"],
-                acao=a["acao"],
+    blocos = [cabecalho]
+    for a in lista_alertas:
+        nivel = a["nivel"] if a["nivel"] in {"alerta", "atencao", "info"} else "info"
+        if com_cta:
+            href, rotulo_cta = _cta_alerta(a)
+            blocos.append(
+                substituir(
+                    """<article class="gestor-bar nivel-$nivel_bar faixa faixa-$nivel">
+  <div class="gestor-copy">
+    <div class="gestor-head">
+      <span class="gestor-kicker">GESTOR</span>
+      <h2 class="gestor-titulo">$titulo</h2>
+    </div>
+    <p class="gestor-evidencia evidencia">$evidencia</p>
+    <p class="gestor-acao acao">$acao</p>
+  </div>
+  <a href="$href" class="gestor-cta">$rotulo_cta →</a>
+</article>""",
+                    nivel=nivel,
+                    nivel_bar="ok" if nivel == "info" else nivel,
+                    titulo=a["titulo"],
+                    evidencia=a["evidencia"],
+                    acao=a["acao"],
+                    href=href,
+                    rotulo_cta=rotulo_cta,
+                )
             )
-            for a in lista
-        ],
-        "",
+        else:
+            blocos.append(
+                substituir(
+                    _ALERTA,
+                    nivel=nivel,
+                    titulo=a["titulo"],
+                    evidencia=a["evidencia"],
+                    acao=a["acao"],
+                )
+            )
+    return juntar(blocos, "")
+
+
+def _health_ribbon(
+    estado: Estado,
+    bat: dict | None = None,
+    lock: dict | None = None,
+    ag_curta: dict | None = None,
+    alertas: list[dict] | None = None,
+    env: dict[str, str] | None = None,
+) -> Raw:
+    """Faixa contínua de telemetria ao vivo (`.health-ribbon`), compartilhada entre telas."""
+    hb = bat if bat is not None else estado.heartbeats()
+    lk = lock if lock is not None else estado.lock()
+    ag_c = ag_curta if ag_curta is not None else estado._agenda_curta(do_arquivo=env)
+    build = info_build()
+
+    tom_sync = _tom_heartbeat(hb["sync"], estado.cfg.health_tolerance)
+    tom_resp = _tom_heartbeat(hb["responder"], estado.cfg.responder_health_tolerance)
+
+    niveis = {a.get("nivel") for a in (alertas or ())}
+    if "alerta" in niveis or tom_sync == "alerta":
+        chip_classe, chip_rotulo = "alerta", "Alerta"
+    elif "atencao" in niveis or tom_resp == "alerta":
+        chip_classe, chip_rotulo = "atencao", "Atenção"
+    else:
+        chip_classe, chip_rotulo = "ok", "Saudável"
+
+    base_sync = Raw(f' data-base-s="{int(hb["sync"])}"') if hb["sync"] is not None else Raw("")
+    base_resp = Raw(f' data-base-s="{int(hb["responder"])}"') if hb["responder"] is not None else Raw("")
+
+    proximo = ag_c.get("proximo") or ""
+    proximo_txt = proximo[11:16] if proximo else "não ancorado"
+
+    lock_chip = (
+        substituir(
+            '<span class="status-chip rodando">◌ $cmd em andamento</span>',
+            cmd=lk.get("comando") or "job",
+        )
+        if lk
+        else Raw("")
+    )
+
+    return substituir(
+        """<div class="health-ribbon" data-regiao="saude-faixa" data-trigger="hb, lock">
+  <span class="vivo vivo-frio vivo-badge"><span class="vivo-pulso" aria-hidden="true"></span>AO VIVO</span>
+  <span class="status-chip $chip_classe">● $chip_rotulo</span>
+  <span class="health-metric">Agendador <strong data-vivo="hb-sync"$base_sync>$hb_sync</strong></span>
+  <span class="health-metric">Responder <strong data-vivo="hb-resp"$base_resp>$hb_resp</strong></span>
+  <span class="health-metric">Próximo ciclo <strong data-vivo="proximo" data-alvo="$proximo_iso">$proximo_txt</strong></span>
+  $lock_chip
+  <div class="health-right"><span class="build-tag" title="Build $build_em">$build_rotulo</span></div>
+</div>""",
+        chip_classe=chip_classe,
+        chip_rotulo=chip_rotulo,
+        base_sync=base_sync,
+        hb_sync=_humano(hb["sync"]),
+        base_resp=base_resp,
+        hb_resp=_humano(hb["responder"]),
+        proximo_iso=proximo,
+        proximo_txt=proximo_txt,
+        lock_chip=lock_chip,
+        build_em=build["build_em"] or "local",
+        build_rotulo=build["rotulo"],
     )
 
 
 def _pagina(
-    estado: Estado, titulo: str, corpo: Raw, ativo: str, rodape: Raw = Raw("")
+    estado: Estado,
+    titulo: str,
+    corpo: Raw,
+    ativo: str,
+    rodape: Raw = Raw(""),
+    env: dict[str, str] | None = None,
+    saude: Raw | None = None,
 ) -> str:
-    """`render.pagina` já sabendo o vault e o diagnóstico deste painel.
+    """`render.pagina` já sabendo o vault, telemetria e o diagnóstico deste painel.
 
     Toda tela autenticada passa por aqui, e é isso que faz a faixa de configuração
     aparecer onde quer que a aba tenha sido aberta. A tela de **login** chama
@@ -658,19 +1014,22 @@ def _pagina(
         rotulo=build["rotulo"],
     )
     rodape_final = juntar([rodape, selo_build], "") if rodape else selo_build
+    do_env = env if env is not None else env_io.ler_memo(estado.cfg.env_path)
+    faixa_saude = saude if saude is not None else _health_ribbon(estado, env=do_env)
     return pagina(
         titulo,
         corpo,
         ativo=ativo,
         vault=str(estado.cfg.vault_path),
         rodape=rodape_final,
-        faixa=_alertas_config(estado),
+        faixa=_alertas_config(estado, do_arquivo=do_env),
+        saude=faixa_saude,
     )
 
 
-def _alertas_config(estado: Estado) -> Raw:
+def _alertas_config(estado: Estado, do_arquivo: dict[str, str] | None = None) -> Raw:
     """As faixas de configuração, ou nada. Silêncio quando está tudo no lugar."""
-    diagnostico = estado.diagnostico_config()
+    diagnostico = estado.diagnostico_config(do_arquivo=do_arquivo)
     if not diagnostico:
         return Raw("")
     return substituir(
@@ -712,13 +1071,13 @@ def _linha_execucao(dados: dict) -> list[object]:
     # Processo que fica de pé por desenho não é job em andamento. Mostrar
     # "rodando" para o painel faria a tela parecer ter um sync travado desde
     # ontem — e é o próprio painel.
-    estado = dados.get("status") or "?"
-    if estado == "rodando" and dados.get("longevo"):
-        estado = "de pé"
+    estado_run = dados.get("status") or "?"
+    if estado_run == "rodando" and dados.get("longevo"):
+        estado_run = "de pé"
     return [
         (dados.get("inicio") or "")[:19].replace("T", " "),
         dados.get("comando") or "?",
-        _selo(estado),
+        _selo(estado_run),
         "—" if dados.get("duracao_s") is None else f"{dados['duracao_s']:.1f} s",
         resumo_contadores,
         dados.get("erro") or "",
@@ -734,7 +1093,8 @@ def _tabela_execucoes(runs: list[dict]) -> Raw:
 
 
 def _view_painel(estado: Estado) -> str:
-    dados = estado.com_alertas()
+    snap = estado.instantaneo()
+    dados = estado.com_alertas(snap=snap)
     bat, tol = dados["heartbeats"], dados["tolerancia_s"]
     acervo = dados["acervo"]
     triagem = acervo["por_triagem"]
@@ -771,7 +1131,7 @@ def _view_painel(estado: Estado) -> str:
     lock = dados["lock"]
     aviso_lock = (
         substituir(
-            "<p class=aviso>$comando está rodando agora (pid $pid, desde $desde).</p>",
+            '<p class="aviso">$comando está rodando agora (pid $pid, desde $desde).</p>',
             comando=lock.get("comando"),
             pid=lock.get("pid"),
             desde=lock.get("desde"),
@@ -780,109 +1140,113 @@ def _view_painel(estado: Estado) -> str:
         else Raw("")
     )
 
-    corpo = substituir(
-        """<h1>Painel</h1>
-$aviso_lock
-<section class=cartoes>$cartoes</section>
-
-<h2>Gestor</h2>
-<section class=alertas>$alertas</section>
-
-<h2>O ciclo</h2>
-$ciclo
-
-<h2>Canais</h2>
-$cursores
-
-<h2>Últimas execuções</h2>
-$execucoes
-<p><a href="/execucoes">todas as execuções →</a></p>
-
-<h2>Leitura do acervo</h2>
-<p class=detalhe>$leitura</p>""",
-        aviso_lock=aviso_lock,
-        cartoes=cartoes,
-        alertas=_alertas(dados["alertas"]),
-        ciclo=tabela(
-            ["comando", "última vez", "status", "duração", "contadores"],
-            [
+    bloco_kpis = bento_card(
+        "Resumo operacional",
+        substituir('<div class="sub-kpis sub-kpis-4 cartoes">$cartoes</div>', cartoes=cartoes),
+        nota="conferência número a número",
+    )
+    bloco_gestor = bento_card(
+        "Gestor",
+        substituir('<div class="alertas">$alertas</div>', alertas=_alertas(dados["alertas"])),
+        nota="oito regras ativas",
+    )
+    bloco_ciclo = bento_card(
+        "O ciclo",
+        rolagem(
+            tabela(
+                ["comando", "última vez", "status", "duração", "contadores"],
                 [
-                    comando,
-                    "nunca" if not run else (run.get("inicio") or "")[:19].replace("T", " "),
-                    _selo((run or {}).get("status") or "sem registro"),
-                    "—" if not run or run.get("duracao_s") is None else f"{run['duracao_s']:.1f} s",
-                    ", ".join(f"{k}: {v}" for k, v in ((run or {}).get("contadores") or {}).items()) or "—",
-                ]
-                for comando, run in dados["ultimos"].items()
-            ],
-            vazio="Nenhum comando do ciclo registrado ainda.",
-        ),
-        cursores=tabela(
-            ["canal", "nome", "última mensagem", "último run", "histórico"],
-            [
-                [
-                    c["canal"],
-                    c["nome"] or "—",
-                    c["ultima_mensagem"] or "—",
-                    (c["ultimo_run"] or "—")[:19].replace("T", " "),
-                    "concluído" if c["backfill_concluido"] else (c["backfill_cursor"] or "não começou"),
-                ]
-                for c in dados["cursores"]
-            ],
-            vazio="Nenhum canal configurado em DISCORD_CHANNEL_IDS.",
-        ),
-        execucoes=_tabela_execucoes(dados["ultimas_execucoes"][:5]),
-        leitura=(
-            f"{dados['leitura']['total']} notas · "
-            f"{dados['leitura']['lidos_do_disco']} lidas do disco, "
-            f"{dados['leitura']['reusados_do_memo']} reusadas do memo"
-            + (
-                f" · {dados['leitura']['ilegiveis']} ilegível(is)"
-                if dados["leitura"]["ilegiveis"]
-                else ""
+                    [
+                        comando,
+                        "nunca" if not run else (run.get("inicio") or "")[:19].replace("T", " "),
+                        _selo((run or {}).get("status") or "sem registro"),
+                        "—" if not run or run.get("duracao_s") is None else f"{run['duracao_s']:.1f} s",
+                        ", ".join(f"{k}: {v}" for k, v in ((run or {}).get("contadores") or {}).items()) or "—",
+                    ]
+                    for comando, run in dados["ultimos"].items()
+                ],
+                vazio="Nenhum comando do ciclo registrado ainda.",
             )
         ),
+        nota="quatro comandos",
     )
-    return _pagina(estado, "Painel", corpo, ativo="/")
+    bloco_canais = bento_card(
+        "Canais",
+        rolagem(
+            tabela(
+                ["canal", "nome", "última mensagem", "último run", "histórico"],
+                [
+                    [
+                        c["canal"],
+                        c["nome"] or "—",
+                        c["ultima_mensagem"] or "—",
+                        (c["ultimo_run"] or "—")[:19].replace("T", " "),
+                        "concluído" if c["backfill_concluido"] else (c["backfill_cursor"] or "não começou"),
+                    ]
+                    for c in dados["cursores"]
+                ],
+                vazio="Nenhum canal configurado em DISCORD_CHANNEL_IDS.",
+            )
+        ),
+        nota="cursores em .state/",
+    )
+    bloco_execucoes = bento_card(
+        "Últimas execuções",
+        juntar(
+            [
+                rolagem(_tabela_execucoes(dados["ultimas_execucoes"][:5])),
+                Raw('<p><a href="/execucoes" class="pend-btn">todas as execuções →</a></p>'),
+            ],
+            "\n",
+        ),
+        nota="5 mais recentes",
+    )
+    leitura_txt = (
+        f"{dados['leitura']['total']} notas · "
+        f"{dados['leitura']['lidos_do_disco']} lidas do disco, "
+        f"{dados['leitura']['reusados_do_memo']} reusadas do memo"
+        + (
+            f" · {dados['leitura']['ilegiveis']} ilegível(is)"
+            if dados["leitura"]["ilegiveis"]
+            else ""
+        )
+    )
+    bloco_leitura = bento_card(
+        "Leitura do acervo",
+        substituir('<p class="detalhe">$leitura</p>', leitura=leitura_txt),
+        nota="memo por assinatura de disco",
+    )
 
-
-_HERO = """<section class="hero">
-  <div class="hero-num">
-    <p class=hero-rotulo>no acervo</p>
-    <p class=hero-valor data-vivo=total>$total</p>
-    <p class=hero-detalhe>$periodo</p>
+    corpo = substituir(
+        """<div class="page-stack">
+  <div class="page-head">
+    <h1>Painel</h1>
+    <p class="detalhe">Visão tabular detalhada do estado operacional.</p>
   </div>
-  <div class="hero-kpis">$kpis</div>
-</section>"""
-
-_KPI = """<article class="kpi $tom">
-  <p class=kpi-rotulo>$rotulo</p>
-  <p class=kpi-valor$atributo>$valor</p>
-  <p class=kpi-detalhe>$detalhe</p>
-</article>"""
-
-
-def _kpi(rotulo: str, valor: object, detalhe: str = "", tom: str = "", vivo: str = "") -> Raw:
-    return substituir(
-        _KPI,
-        rotulo=rotulo,
-        valor=valor,
-        detalhe=detalhe,
-        tom=tom,
-        atributo=Raw(f' data-vivo="{escapar(vivo)}"') if vivo else Raw(""),
+  $aviso_lock
+  $bloco_kpis
+  $bloco_gestor
+  $bloco_ciclo
+  $bloco_canais
+  $bloco_execucoes
+  $bloco_leitura
+</div>""",
+        aviso_lock=aviso_lock,
+        bloco_kpis=bloco_kpis,
+        bloco_gestor=bloco_gestor,
+        bloco_ciclo=bloco_ciclo,
+        bloco_canais=bloco_canais,
+        bloco_execucoes=bloco_execucoes,
+        bloco_leitura=bloco_leitura,
     )
-
-
-_CARTA = """<article class="carta">
-  <header><h3>$titulo</h3><span class=carta-nota>$nota</span></header>
-  $corpo
-</article>"""
-
-
-def _carta(titulo: str, corpo: Raw, nota: str = "") -> Raw:
-    """Um gráfico por carta, com título que **nomeia a série** — daí não haver legenda
-    em gráfico de série única: a legenda repetiria o título e custaria espaço."""
-    return substituir(_CARTA, titulo=titulo, nota=nota, corpo=corpo)
+    saude = _health_ribbon(
+        estado,
+        bat=bat,
+        lock=lock,
+        alertas=dados["alertas"],
+        env=snap.env,
+    )
+    return _pagina(estado, "Painel", corpo, ativo="/estado", env=snap.env, saude=saude)
 
 
 def _delta(n: int) -> str:
@@ -893,161 +1257,297 @@ def _delta(n: int) -> str:
     return "igual aos 7 dias anteriores"
 
 
+def _pendencia_item_html(item: dict) -> Raw:
+    onde = str(item.get("onde") or "")
+    de_quem = str(item.get("de_quem") or "")
+    nivel = "atencao" if de_quem == "você" else "info"
+    if onde.startswith("/"):
+        acao = substituir('<a href="$onde" class="pend-btn">Abrir →</a>', onde=onde)
+        detalhe = onde
+    else:
+        acao = Raw("")
+        detalhe = onde
+    return substituir(
+        """<div class="pend-item nivel-$nivel">
+  <span class="pend-num">$quantos</span>
+  <div class="pend-body">
+    <p class="pend-title">$o_que</p>
+    <p class="pend-desc">$detalhe</p>
+  </div>
+  $acao
+</div>""",
+        nivel=nivel,
+        quantos=item.get("quantos", 0),
+        o_que=item.get("o_que", ""),
+        detalhe=detalhe,
+        acao=acao,
+    )
+
+
+def _regioes_dashboard(
+    estado: Estado,
+    quais: tuple[str, ...] | list[str] | None = None,
+    snap: Instantaneo | None = None,
+    d: dict | None = None,
+) -> tuple[dict[str, Raw], dict, Instantaneo]:
+    """Monta as regiões HTML parciais do Cockpit Operacional (`/` e `/api/painel/fragmentos`)."""
+    s = snap if snap is not None else estado.instantaneo()
+    dados = d if d is not None else estado.dashboard(snap=s)
+    pedidas = set(quais) if quais is not None else set(REGIOES_DASHBOARD)
+    ag = dados["agregado"]
+    saida: dict[str, Raw] = {}
+
+    if "saude-faixa" in pedidas:
+        saida["saude-faixa"] = _health_ribbon(
+            estado,
+            bat=dados["heartbeats"],
+            lock=dados["lock"],
+            ag_curta=dados["agenda"],
+            alertas=dados["alertas"],
+            env=s.env,
+        )
+
+    if "atencao" in pedidas:
+        saida["atencao"] = substituir(
+            """<section class="area-atencao" data-regiao="atencao" data-trigger="acervo, runs, hb" aria-live="polite">
+  <div class="alertas">$alertas</div>
+</section>""",
+            alertas=_alertas(dados["alertas"], com_cta=True),
+        )
+
+    if "status" in pedidas:
+        total = ag["total"]
+        pct_triado = round(ag["triados"] / total * 100) if total else 0
+        periodo = (
+            f"de {ag['primeiro_dia']} a {ag['ultimo_dia']} · {ag['dias_com_captura']} dias ativos"
+            if ag["primeiro_dia"]
+            else "nenhuma nota capturada ainda"
+        )
+        aviso_lock = (
+            substituir(
+                '<p class="aviso">$comando está rodando agora (pid $pid, desde $desde).</p>',
+                comando=(dados["lock"] or {}).get("comando"),
+                pid=(dados["lock"] or {}).get("pid"),
+                desde=(dados["lock"] or {}).get("desde"),
+            )
+            if dados["lock"]
+            else Raw("")
+        )
+        leitura_nota = (
+            f"{dados['custo']['ultimo_custo_ms']} ms · "
+            f"{dados['leitura']['lidos_do_disco']}/{dados['leitura']['total']} disco"
+        )
+        hero_corpo = substituir(
+            """<div class="hero-stack">
+  <div>
+    <p class="hero-number" data-vivo="total">$total</p>
+    <p class="hero-meta">$periodo</p>
+    $aviso_lock
+  </div>
+  <div class="sub-kpis">
+    <div class="sub-kpi" title="$delta7">
+      <span class="sub-kpi-label">7 dias</span>
+      <span class="sub-kpi-val">$ultimos7</span>
+    </div>
+    <div class="sub-kpi" title="média de $media_dia/dia na semana">
+      <span class="sub-kpi-label">Hoje</span>
+      <span class="sub-kpi-val">$hoje</span>
+    </div>
+    <div class="sub-kpi" title="$triados de $total triadas">
+      <span class="sub-kpi-label">Triado</span>
+      <span class="sub-kpi-val">$pct_triado%</span>
+    </div>
+  </div>
+</div>""",
+            total=total,
+            periodo=periodo,
+            aviso_lock=aviso_lock,
+            delta7=_delta(ag["delta7"]),
+            ultimos7=ag["ultimos7"],
+            media_dia=ag["media_dia"],
+            hoje=ag["hoje"],
+            triados=ag["triados"],
+            pct_triado=pct_triado,
+        )
+        saida["status"] = bento_card(
+            "Acervo Total",
+            hero_corpo,
+            nota=leitura_nota,
+            classe="area-status",
+            regiao="status",
+            trigger="acervo, hb, lock",
+        )
+
+    if "ritmo" in pedidas:
+        serie = [
+            svg.Fatia(
+                rotulo=x["dia"][5:],
+                valor=x["quantos"],
+                dica=f"{x['dia']}: {x['quantos']} nota(s)",
+            )
+            for x in ag["serie"]
+        ]
+        na_janela = sum(x["quantos"] for x in ag["serie"])
+        pill = substituir(
+            '<span class="delta-pill">$texto</span>',
+            texto=f"{na_janela} na janela · {_delta(ag['delta7'])}",
+        )
+        saida["ritmo"] = bento_card(
+            "Ritmo de Captura · 30 dias",
+            svg.colunas(serie),
+            nota=pill,
+            classe="area-ritmo",
+            regiao="ritmo",
+            trigger="acervo",
+        )
+
+    if "triagem" in pedidas:
+        fatias_tri = [
+            svg.Fatia(rotulo=k, valor=v, dica=f"{k}: {v} nota(s)")
+            for k, v in ag["por_triagem"].items()
+        ]
+        corpo_tri = juntar(
+            [
+                svg.empilhada(fatias_tri),
+                svg.legenda_ordinal(fatias_tri),
+                substituir(
+                    '<div class="medidor-wrap">$med</div>',
+                    med=svg.medidor(ag["triados"], ag["total"], "Cobertura triada"),
+                ),
+            ],
+            "\n",
+        )
+        saida["triagem"] = bento_card(
+            "Triagem",
+            corpo_tri,
+            nota="rampa ordinal · 4 etapas",
+            classe="area-triagem",
+            regiao="triagem",
+            trigger="acervo",
+        )
+
+    if "categorias" in pedidas:
+        saida["categorias"] = bento_card(
+            "Categorias",
+            svg.barras(
+                [svg.Fatia(rotulo=x["rotulo"], valor=x["quantos"]) for x in ag["por_categoria"]]
+            ),
+            nota="o que você mais guarda",
+            classe="area-categorias",
+            regiao="categorias",
+            trigger="acervo",
+        )
+
+    if "dominios" in pedidas:
+        saida["dominios"] = bento_card(
+            "Domínios",
+            svg.barras(
+                [svg.Fatia(rotulo=x["rotulo"], valor=x["quantos"]) for x in ag["por_dominio"]]
+            ),
+            nota="fontes principais",
+            classe="area-dominios",
+            regiao="dominios",
+            trigger="acervo",
+        )
+
+    if "execucoes" in pedidas:
+        execucoes = list(reversed(dados["ultimas_execucoes"]))
+        estados = [
+            (
+                r.get("status") or "?",
+                f"{(r.get('inicio') or '')[:19].replace('T', ' ')} · {r.get('comando')} · {r.get('status')}",
+            )
+            for r in execucoes
+        ]
+        contagem: dict[str, int] = {}
+        for e, _ in estados:
+            contagem[e] = contagem.get(e, 0) + 1
+        saida["execucoes"] = bento_card(
+            "Execuções Recentes",
+            juntar([svg.faixa_status(estados), svg.legenda_status(contagem)], "\n"),
+            nota=f"{len(estados)} runs · mais antigo à esquerda",
+            classe="area-execucoes",
+            regiao="execucoes",
+            trigger="runs",
+        )
+
+    if "pendencias" in pedidas:
+        pend = dados["pendencias"]
+        de_voce = [x for x in pend if x.get("de_quem") == "você"]
+        do_pipeline = [x for x in pend if x.get("de_quem") != "você"]
+
+        lista_voce = (
+            substituir(
+                '<div class="pend-list">$itens</div>',
+                itens=juntar([_pendencia_item_html(x) for x in de_voce], "\n"),
+            )
+            if de_voce
+            else Raw('<p class="vazio">Nada esperando você agora.</p>')
+        )
+        lista_pipe = (
+            substituir(
+                '<div class="pend-list">$itens</div>',
+                itens=juntar([_pendencia_item_html(x) for x in do_pipeline], "\n"),
+            )
+            if do_pipeline
+            else Raw('<p class="vazio">Pipeline sem pendências abertas.</p>')
+        )
+
+        card_voce = bento_card("Esperando você", lista_voce, nota="decisões humanas")
+        card_pipe = bento_card(
+            "Esperando o pipeline", lista_pipe, nota="automação & infraestrutura"
+        )
+        saida["pendencias"] = substituir(
+            """<section class="area-pendencias pendencias-grid" data-regiao="pendencias" data-trigger="acervo, runs, env">
+  $card_voce
+  $card_pipe
+</section>""",
+            card_voce=card_voce,
+            card_pipe=card_pipe,
+        )
+
+    return saida, dados, s
+
+
 def _view_dashboard(estado: Estado) -> str:
-    d = estado.dashboard()
-    ag = d["agregado"]
-    bat, tol = d["heartbeats"], d["tolerancia_s"]
-
-    kpis = juntar([
-        _kpi("últimos 7 dias", ag["ultimos7"], _delta(ag["delta7"]),
-             tom="bom" if ag["delta7"] >= 0 else ""),
-        _kpi("hoje", ag["hoje"], f"média de {ag['media_dia']}/dia na semana"),
-        _kpi("agendador", _humano(bat["sync"]),
-             f"tolera {_humano(tol['sync'])}",
-             tom=_tom_heartbeat(bat["sync"], tol["sync"]), vivo="hb-sync"),
-        _kpi("responder", _humano(bat["responder"]), "volta de 60 em 60 s",
-             tom=_tom_heartbeat(bat["responder"], tol["responder"]), vivo="hb-resp"),
-    ], "")
-
-    hero = substituir(
-        _HERO,
-        total=ag["total"],
-        periodo=(f"de {ag['primeiro_dia']} a {ag['ultimo_dia']} · "
-                 f"{ag['dias_com_captura']} dias com captura"),
-        kpis=kpis,
-    )
-
-    # --- ritmo: série temporal de uma série só, um tom só, rótulo no extremo
-    serie = [
-        svg.Fatia(rotulo=x["dia"][5:], valor=x["quantos"],
-                  dica=f"{x['dia']}: {x['quantos']} nota(s)")
-        for x in ag["serie"]
-    ]
-    ritmo = _carta(
-        "Captura por dia, últimos 30",
-        svg.colunas(serie),
-        f"{sum(x['quantos'] for x in ag['serie'])} notas na janela",
-    )
-
-    # --- triagem: rampa ordinal, porque a ordem do ciclo é o significado
-    fatias_tri = [
-        svg.Fatia(rotulo=k, valor=v, dica=f"{k}: {v} nota(s)")
-        for k, v in ag["por_triagem"].items()
-    ]
-    triagem = _carta(
-        "Triagem do acervo",
-        Raw(str(svg.empilhada(fatias_tri))
-            + str(svg.legenda_ordinal(fatias_tri))
-            + str(svg.medidor(ag["triados"], ag["total"], "triado"))),
-        "inbox → lido → aplicado | descartado",
-    )
-
-    categorias = _carta(
-        "Por categoria",
-        svg.barras([
-            svg.Fatia(rotulo=x["rotulo"], valor=x["quantos"]) for x in ag["por_categoria"]
-        ]),
-        "o que você mais guarda",
-    )
-
-    dominios = _carta(
-        "De onde vem",
-        svg.barras([
-            svg.Fatia(rotulo=x["rotulo"], valor=x["quantos"]) for x in ag["por_dominio"]
-        ]),
-        "domínio da URL",
-    )
-
-    # --- execuções: faixa de status, com legenda nomeando cada estado
-    execucoes = list(reversed(d["ultimas_execucoes"]))
-    estados = [
-        (r.get("status") or "?",
-         f"{(r.get('inicio') or '')[:19].replace('T', ' ')} · {r.get('comando')} · {r.get('status')}")
-        for r in execucoes
-    ]
-    contagem: dict[str, int] = {}
-    for e, _ in estados:
-        contagem[e] = contagem.get(e, 0) + 1
-    faixa = _carta(
-        "Últimas execuções",
-        Raw(str(svg.faixa_status(estados)) + str(svg.legenda_status(contagem))),
-        f"{len(estados)} runs · mais antigo à esquerda",
-    )
-
-    pend = d["pendencias"]
-    pendencias = _carta(
-        "Esperando trabalho",
-        tabela(
-            ["o que", "quantos", "de quem", "onde"],
-            [[x["o_que"], x["quantos"], x["de_quem"],
-              substituir('<a href="$onde">$onde</a>', onde=x["onde"])
-              if x["onde"].startswith("/") else x["onde"]]
-             for x in pend],
-            vazio="Nada pendente. Raro e bom.",
-        ),
-        "máquina e humano separados",
-    )
-
-    ag_curta = d["agenda"]
-    proximo = ag_curta["proximo"]
+    regioes, d, snap = _regioes_dashboard(estado)
     corpo = substituir(
-        """<h1>Painel</h1>
-$hero
-$aviso_lock
-
-<h2>Precisa de atenção</h2>
-<section class=alertas>$alertas</section>
-
-<section class=grade>
+        """<div class="cockpit-grid">
+$atencao
+$status
 $ritmo
 $triagem
 $categorias
 $dominios
+$execucoes
 $pendencias
-$faixa
-</section>
-
-<h2>Agora</h2>
-$agora
-<p class=detalhe>$custo</p>""",
-        hero=hero,
-        aviso_lock=(
-            substituir(
-                "<p class=aviso>$comando está rodando agora (pid $pid, desde $desde).</p>",
-                comando=(d["lock"] or {}).get("comando"),
-                pid=(d["lock"] or {}).get("pid"),
-                desde=(d["lock"] or {}).get("desde"),
-            ) if d["lock"] else Raw("")
-        ),
-        alertas=_alertas(d["alertas"]),
-        ritmo=ritmo,
-        triagem=triagem,
-        categorias=categorias,
-        dominios=dominios,
-        pendencias=pendencias,
-        faixa=faixa,
-        agora=tabela(
-            ["o quê", "estado"],
-            [
-                ["próximo disparo",
-                 Raw(f'<span data-vivo="proximo" data-alvo="{escapar(proximo or "")}">'
-                     f'{escapar((proximo or "não ancorado")[11:16])}</span>')],
-                ["modo do agendador", f"{ag_curta['modo']} — {ag_curta['detalhe']}"],
-                ["painel de pé há",
-                 Raw(f'<span data-vivo="uptime">{escapar(_humano(d["painel_de_pe_s"]))}</span>')],
-                ["notas lidas do disco nesta visita",
-                 f"{d['leitura']['lidos_do_disco']} de {d['leitura']['total']}"],
-            ],
-        ),
-        custo=(
-            f"agregado recalculado {d['custo']['calculos']}× e reusado do cache "
-            f"{d['custo']['reusos']}× · último cálculo {d['custo']['ultimo_custo_ms']} ms"
-        ),
+</div>""",
+        atencao=regioes["atencao"],
+        status=regioes["status"],
+        ritmo=regioes["ritmo"],
+        triagem=regioes["triagem"],
+        categorias=regioes["categorias"],
+        dominios=regioes["dominios"],
+        execucoes=regioes["execucoes"],
+        pendencias=regioes["pendencias"],
+    )
+    rodape = substituir(
+        '<span>Uptime do painel: <strong data-vivo="uptime">$uptime</strong></span>'
+        '<span>agregado $calculos× calc · $reusos× cache · $custo_ms ms · $modo</span>',
+        uptime=_humano(d["painel_de_pe_s"]),
+        calculos=d["custo"]["calculos"],
+        reusos=d["custo"]["reusos"],
+        custo_ms=d["custo"]["ultimo_custo_ms"],
+        modo=d["agenda"]["modo"],
     )
     return _pagina(
-        estado, "Painel", corpo, ativo="/",
-        rodape=Raw('<span class="vivo vivo-frio"><span class="vivo-pulso"></span>'
-                   "ao vivo · atualiza sozinho</span>"),
+        estado,
+        "Painel",
+        corpo,
+        ativo="/",
+        rodape=rodape,
+        env=snap.env,
+        saude=regioes["saude-faixa"],
     )
 
 
@@ -1057,67 +1557,142 @@ def _view_execucoes(estado: Estado, consulta: dict) -> str:
     filtros = juntar(
         [
             substituir(
-                '<a href="$href" class="$classe">$rotulo</a>',
+                '<a href="$href" class="seg-btn $classe">$rotulo</a>',
                 href="/execucoes" if not c else f"/execucoes?comando={c}",
-                classe="ativo" if (comando or "") == c else "",
+                classe="ativo is-active" if (comando or "") == c else "",
                 rotulo=c or "todos",
             )
             for c in ("", "sync", "backfill", "sintese", "ressurgir", "responder")
         ],
         " ",
     )
-    corpo = substituir(
-        """<h1>Execuções</h1>
-<p class=detalhe>Uma linha por run, do mais recente para o mais antigo. Vem de
-<code>.state/runs/</code> — não do log do Docker, que rotaciona.</p>
-$aviso
-<h2>Rodar agora</h2>
-<p class=detalhe>Dispara <code>python3 -m dlb &lt;comando&gt;</code> — o mesmo caminho
-do container, então passa pelo mesmo lock. Se outra execução estiver no ar, a sua é
-recusada em vez de corromper o cursor.</p>
-<div class=acoes>$botoes</div>
-<nav class=filtros>$filtros</nav>
-$tabela""",
-        aviso=estado.pegar_aviso(),
-        botoes=juntar(
-            [
-                substituir(
-                    """<form method=post action="/executar">
+    botoes = juntar(
+        [
+            substituir(
+                """<form method=post action="/executar">
   <input type=hidden name=csrf value="$csrf">
   <input type=hidden name=comando value="$comando">
   <input type=hidden name=volta value="/execucoes">
-  <button type=submit class=secundario title="$ajuda">$comando</button>
+  <button type=submit class="secundario" title="$ajuda">$comando</button>
 </form>""",
-                    csrf=estado.csrf,
-                    comando=nome,
-                    ajuda=ajuda,
-                )
-                for nome, ajuda in acoes.COMANDOS.items()
-            ],
-            "",
+                csrf=estado.csrf,
+                comando=nome,
+                ajuda=ajuda,
+            )
+            for nome, ajuda in acoes.COMANDOS.items()
+        ],
+        "",
+    )
+    card_rodar = bento_card(
+        "Rodar agora",
+        substituir(
+            """<p class="detalhe">Dispara <code>python3 -m dlb &lt;comando&gt;</code> — o mesmo caminho
+do container, então passa pelo mesmo lock. Se outra execução estiver no ar, a sua é
+recusada em vez de corromper o cursor.</p>
+<div class="acoes">$botoes</div>""",
+            botoes=botoes,
         ),
-        filtros=filtros,
-        tabela=_tabela_execucoes(runs),
+        nota="protegido por flock + CSRF",
+    )
+    card_historico = bento_card(
+        "Histórico de execuções",
+        substituir(
+            """<nav class="filtros seg-group" aria-label="Filtrar por comando">$filtros</nav>
+$tabela""",
+            filtros=filtros,
+            tabela=rolagem(_tabela_execucoes(runs)),
+        ),
+        nota=f"{len(runs)} run(s)",
+    )
+    corpo = substituir(
+        """<div class="page-stack">
+  <div class="page-head">
+    <h1>Execuções</h1>
+    <p class="detalhe">Uma linha por run, do mais recente para o mais antigo. Vem de
+    <code>.state/runs/</code> — não do log do Docker, que rotaciona.</p>
+  </div>
+  $aviso
+  $card_rodar
+  $card_historico
+</div>""",
+        aviso=estado.pegar_aviso(),
+        card_rodar=card_rodar,
+        card_historico=card_historico,
     )
     return _pagina(estado, "Execuções", corpo, ativo="/execucoes")
 
 
-_LOGIN = """<h1>Painel do dlb</h1>
-<p class=detalhe>$motivo</p>
-<form method=post action="/entrar" class=busca>
-  <input type=password name=token placeholder="token do painel" autofocus>
-  <button type=submit>entrar</button>
-</form>"""
+_LOGIN = """<div class="login-wrap">
+  <section class="bento-card login-card">
+    <div class="login-head">
+      <span class="brand-lockup"><span class="brand-dot" aria-hidden="true"></span><strong>LINKBRAIN</strong><span class="brand-sub">/ OPERAÇÕES · Acesso ao Painel</span></span>
+    </div>
+    <p class="detalhe login-motivo">$motivo</p>
+    <div id="nostr-auth-box" class="nostr-auth-box" data-nostr-ativo="$nostr_ativo">
+      <div class="card-head">
+        <h2 class="card-title">Amber / Nostr</h2>
+        <span class="card-note">$nostr_badge</span>
+      </div>
+      $nostr_nota
+      <div class="nostr-actions">
+        <button type="button" id="btn-amber-nip55" class="btn-primario"$nostr_dis>Assinar com Amber (Android · NIP-55)</button>
+        <button type="button" id="btn-nostr-nip07" class="btn-secundario"$nostr_dis>Entrar com Extensão Nostr (NIP-07)</button>
+      </div>
+      <details class="amber-manual">
+        <summary>Desktop → Celular: assinar manualmente no Amber</summary>
+        <div class="amber-manual-body">
+          <button type="button" id="btn-gerar-desafio" class="btn-secundario"$nostr_dis>Gerar desafio Nostr</button>
+          <label class="campo">
+            <span class="rotulo">Desafio Nostr (JSON para assinar no Amber)</span>
+            <textarea id="nostr-desafio-json" rows="4" readonly placeholder="Clique em Gerar desafio Nostr"></textarea>
+          </label>
+          <form method="post" action="/api/auth/nostr/entrar" id="form-nostr-colar" class="amber-colar-form">
+            <label class="campo">
+              <span class="rotulo">Evento assinado retornado pelo Amber</span>
+              <textarea name="evento" id="nostr-evento-json" rows="4" placeholder="Cole aqui o JSON assinado pelo Amber"></textarea>
+            </label>
+            <button type="submit" class="btn-primario"$nostr_dis>Entrar com evento assinado</button>
+          </form>
+        </div>
+      </details>
+      <p class="auth-status" id="nostr-status" aria-live="polite"></p>
+    </div>
+    <div class="login-divider"><span>ou use o token do painel</span></div>
+    <form method=post action="/entrar" class="busca login-token-form">
+      <input type=password name=token placeholder="token do painel" autofocus>
+      <button type=submit>entrar</button>
+    </form>
+  </section>
+</div>"""
 
 
 def _view_login(estado: Estado, motivo: str = "") -> str:
+    nostr_ativo = estado.nostr_habilitado
+    nostr_nota = (
+        Raw(
+            '<p class="detalhe">Chave pública autorizada via <code>PAINEL_NOSTR_NPUBS</code>. '
+            "Assine o desafio único para abrir sessão.</p>"
+        )
+        if nostr_ativo
+        else Raw(
+            '<p class="detalhe">Login por Nostr/Amber ainda não configurado. '
+            "Defina seu <code>npub1...</code> em <code>PAINEL_NOSTR_NPUBS</code> no <code>.env</code> "
+            "e reinicie o painel para habilitar.</p>"
+        )
+    )
+    motivo_padrao = (
+        "Autentique com Amber / Nostr ou com o token do painel (`PAINEL_TOKEN` no `.env`). "
+        "A sessão vale até o painel ser reiniciado."
+    )
     return pagina(
         "Entrar",
         substituir(
             _LOGIN,
-            motivo=motivo
-            or "Este painel pede token (`PAINEL_TOKEN` no `.env`). A sessão vale até "
-            "o painel ser reiniciado.",
+            motivo=motivo or motivo_padrao,
+            nostr_ativo="1" if nostr_ativo else "0",
+            nostr_badge="habilitado" if nostr_ativo else "não configurado",
+            nostr_nota=nostr_nota,
+            nostr_dis=Raw("") if nostr_ativo else Raw(" disabled"),
         ),
         ativo="",
         vault=str(estado.cfg.vault_path),
@@ -1130,9 +1705,10 @@ def _view_agenda(estado: Estado) -> str:
 
     if dados["fonte"] == "container":
         origem = substituir(
-            "<p class=detalhe>Os números abaixo vêm do <strong>container</strong> "
+            '<article class="gestor-bar nivel-ok faixa faixa-info"><div class="gestor-copy">'
+            "<p class=gestor-evidencia>Os números abaixo vêm do <strong>container</strong> "
             "($container, $status$saude) — é ele que manda. O que o arquivo diz está "
-            "na tabela de divergências.</p>",
+            "na tabela de divergências.</p></div></article>",
             container=inspecao["container"],
             status=inspecao["status"],
             saude=f", saúde {inspecao['saude']}" if inspecao.get("saude") else "",
@@ -1144,25 +1720,33 @@ def _view_agenda(estado: Estado) -> str:
             else "não consegui falar com o docker (ou o container nunca foi criado)"
         )
         origem = substituir(
-            "<p class=aviso>Mostrando o que <strong>$arquivo</strong> diz, porque $motivo. "
+            '<article class="gestor-bar nivel-atencao faixa faixa-atencao aviso"><div class="gestor-copy">'
+            "<p class=gestor-evidencia>Mostrando o que <strong>$arquivo</strong> diz, porque $motivo. "
             "Se o container subir com outro valor, é o dele que vale — `restart` não relê o "
-            "`.env`, só `up`.</p>",
+            "`.env`, só `up`.</p></div></article>",
             arquivo=dados["env_path"],
             motivo=motivo,
         )
 
     avisos = juntar(
-        [substituir("<article class='faixa faixa-atencao'><p>$texto</p></article>", texto=a)
-         for a in dados["avisos"]],
+        [
+            substituir(
+                '<article class="gestor-bar nivel-atencao faixa faixa-atencao">'
+                '<div class="gestor-copy"><p class="gestor-evidencia">$texto</p></div></article>',
+                texto=a,
+            )
+            for a in dados["avisos"]
+        ],
         "",
     ) or Raw("")
 
     duplicadas = dados["duplicadas"]
     aviso_dup = (
         substituir(
-            "<article class='faixa faixa-alerta'><p>Chave repetida no `.env`: $quais. "
+            '<article class="gestor-bar nivel-alerta faixa faixa-alerta"><div class="gestor-copy">'
+            "<p class=gestor-evidencia>Chave repetida no `.env`: $quais. "
             "A <strong>primeira</strong> ocorrência é a que vale — `load_dotenv` usa "
-            "`setdefault`.</p></article>",
+            "`setdefault`.</p></div></article>",
             quais=", ".join(f"{k} (linhas {', '.join(map(str, v))})" for k, v in duplicadas.items()),
         )
         if duplicadas
@@ -1192,60 +1776,90 @@ def _view_agenda(estado: Estado) -> str:
         vazio="Nenhuma: o arquivo e o container dizem a mesma coisa.",
     )
 
+    cartoes = juntar(
+        [
+            _cartao("Modo", dados["modo"], dados["detalhe"]),
+            _cartao(
+                "Próximo disparo",
+                (dados["slots"][0]["proximo"] or "não ancorado")[11:16]
+                if dados["slots"][0]["proximo"]
+                else "depende",
+                (dados["slots"][0]["proximo"] or "")[:10]
+                or "modo intervalo conta do fim do último ciclo",
+            ),
+            _cartao("Fuso do agendador", dados["fuso"], f"agora {dados['agora'][11:19]}"),
+            _cartao(
+                "Ao subir",
+                "roda na hora" if dados["roda_ao_subir"] else "espera o slot",
+                "DLB_RUN_ON_START",
+            ),
+        ],
+        "",
+    )
+    card_resumo = bento_card(
+        "Resumo da agenda",
+        substituir('<div class="sub-kpis sub-kpis-4 cartoes">$cartoes</div>', cartoes=cartoes),
+        nota=f"fonte: {dados['fonte']}",
+    )
+    card_slots = bento_card(
+        "Os quatro comandos do ciclo",
+        juntar(
+            [
+                Raw(
+                    '<p class="detalhe">O laço roda os quatro em sequência a cada disparo, nesta ordem. '
+                    'Cada um decide sozinho se tem trabalho — daí "ativo" não significar "vai fazer algo".</p>'
+                ),
+                rolagem(
+                    tabela(
+                        ["comando", "estado", "por quê", "próximo", "última vez", "observação"],
+                        linhas_slots,
+                        vazio="—",
+                    )
+                ),
+            ],
+            "\n",
+        ),
+        nota="ordem de execução",
+    )
+    card_div = bento_card(
+        ".env contra container",
+        juntar(
+            [
+                Raw(
+                    '<p class="detalhe">Aplicar mudança de agenda é <code>./dlb.sh prod up</code>, que '
+                    "recria o container. <code>restart</code> reaproveita o antigo e o `.env` novo não "
+                    "entra — sem erro nenhum.</p>"
+                ),
+                rolagem(divergencias),
+            ],
+            "\n",
+        ),
+        nota=f"{len(dados['divergencias'])} divergência(s)",
+    )
+
     corpo = substituir(
-        """<h1>Agenda</h1>
-$origem
-$aviso_dup
-$avisos
-
-<section class=cartoes>
-$cartoes
-</section>
-
-<h2>Os quatro comandos do ciclo</h2>
-<p class=detalhe>O laço roda os quatro em sequência a cada disparo, nesta ordem.
-Cada um decide sozinho se tem trabalho — daí "ativo" não significar "vai fazer algo".</p>
-$slots
-
-<h2>.env contra container</h2>
-<p class=detalhe>Aplicar mudança de agenda é <code>./dlb.sh prod up</code>, que
-recria o container. <code>restart</code> reaproveita o antigo e o `.env` novo não
-entra — sem erro nenhum.</p>
-$divergencias""",
+        """<div class="page-stack">
+  <div class="page-head">
+    <h1>Agenda</h1>
+  </div>
+  $origem
+  $aviso_dup
+  $avisos
+  $card_resumo
+  $card_slots
+  $card_div
+</div>""",
         origem=origem,
         aviso_dup=aviso_dup,
         avisos=avisos,
-        cartoes=juntar(
-            [
-                _cartao("Modo", dados["modo"], dados["detalhe"]),
-                _cartao(
-                    "Próximo disparo",
-                    (dados["slots"][0]["proximo"] or "não ancorado")[11:16]
-                    if dados["slots"][0]["proximo"]
-                    else "depende",
-                    (dados["slots"][0]["proximo"] or "")[:10]
-                    or "modo intervalo conta do fim do último ciclo",
-                ),
-                _cartao("Fuso do agendador", dados["fuso"], f"agora {dados['agora'][11:19]}"),
-                _cartao(
-                    "Ao subir",
-                    "roda na hora" if dados["roda_ao_subir"] else "espera o slot",
-                    "DLB_RUN_ON_START",
-                ),
-            ],
-            "",
-        ),
-        slots=tabela(
-            ["comando", "estado", "por quê", "próximo", "última vez", "observação"],
-            linhas_slots,
-            vazio="—",
-        ),
-        divergencias=divergencias,
+        card_resumo=card_resumo,
+        card_slots=card_slots,
+        card_div=card_div,
     )
     return _pagina(estado, "Agenda", corpo, ativo="/agenda")
 
 
-_CHAT_ITEM = """<article class="troca $classe">
+_CHAT_ITEM = """<article class="troca bento-card $classe">
   <p class=pergunta>$pergunta</p>
   <p class=resposta>$texto</p>
   <p class=detalhe>$rodape</p>
@@ -1348,27 +1962,36 @@ def _propostas_html(estado: Estado, registro) -> Raw:
 
 def _view_chat(estado: Estado, consulta: dict, pergunta: str = "") -> str:
     situacao = estado.chat.situacao()
-    corpo = substituir(
-        """<h1>Chat sobre o acervo</h1>
-<p class=detalhe>A mesma função que <code>dlb buscar</code> usa, com o mesmo acervo:
+    situacao_txt = (
+        f"{situacao['chamadas_na_hora']} de {situacao['teto_por_hora']} chamadas na última hora"
+        + (" · uma pergunta rodando agora" if situacao["ocupado"] else "")
+        + " · uma chamada de modelo por vez no painel inteiro"
+    )
+    badge = substituir(
+        '<span class="delta-pill">$backend · $usadas/$teto h</span>',
+        backend=situacao["backend"],
+        usadas=situacao["chamadas_na_hora"],
+        teto=situacao["teto_por_hora"],
+    )
+    card_chat = bento_card(
+        "Chat sobre o acervo",
+        substituir(
+            """<p class="detalhe">A mesma função que <code>dlb buscar</code> usa, com o mesmo acervo:
 a resposta aqui e no terminal são a mesma. O modelo é <code>$backend</code>, rodando
 por binário local — sem chave de API.</p>
-<form method=get action="/chat" class=busca>
+<form method=get action="/chat" class="busca">
   <input type=search name=q value="$pergunta" placeholder="o que você quer saber do que já passou por você?" autofocus>
   <button type=submit>perguntar</button>
 </form>
-<p class=detalhe>$situacao</p>
-$aviso
-<section class=trocas>$trocas</section>""",
-        backend=situacao["backend"],
-        pergunta=pergunta,
-        situacao=(
-            f"{situacao['chamadas_na_hora']} de {situacao['teto_por_hora']} chamadas na última hora"
-            + (" · uma pergunta rodando agora" if situacao["ocupado"] else "")
-            + " · uma chamada de modelo por vez no painel inteiro"
+<p class="detalhe">$situacao</p>""",
+            backend=situacao["backend"],
+            pergunta=pergunta,
+            situacao=situacao_txt,
         ),
-        aviso=estado.pegar_aviso(),
-        trocas=juntar(
+        nota=badge,
+    )
+    trocas = (
+        juntar(
             [
                 Raw(
                     str(_troca(r.como_dict()))
@@ -1381,7 +2004,20 @@ $aviso
             ],
             "",
         )
-        or Raw("<p class=vazio>Nenhuma pergunta ainda nesta sessão do painel.</p>"),
+        or Raw('<p class="vazio">Nenhuma pergunta ainda nesta sessão do painel.</p>')
+    )
+    corpo = substituir(
+        """<div class="page-stack">
+  <div class="page-head">
+    <h1>Chat sobre o acervo</h1>
+  </div>
+  $aviso
+  $card_chat
+  <section class="trocas">$trocas</section>
+</div>""",
+        aviso=estado.pegar_aviso(),
+        card_chat=card_chat,
+        trocas=trocas,
     )
     return _pagina(estado, "Chat", corpo, ativo="/chat")
 
@@ -1487,7 +2123,10 @@ def _view_config(estado: Estado, aviso: Raw = Raw(""), erros: tuple = ()) -> str
         campos = [c for c in painel_schema.CONFIG_SCHEMA if c.grupo == grupo]
         grupos.append(
             substituir(
-                "<fieldset><legend>$grupo</legend>$campos</fieldset>",
+                '<fieldset class="bento-card config-group">'
+                "<legend>$grupo</legend>"
+                '<div class="config-grid">$campos</div>'
+                "</fieldset>",
                 grupo=grupo,
                 campos=juntar(
                     [
@@ -1508,11 +2147,13 @@ def _view_config(estado: Estado, aviso: Raw = Raw(""), erros: tuple = ()) -> str
         Raw("")
         if not dados["pendentes"]
         else substituir(
-            """<article class='faixa faixa-atencao'>
-  <h3>Salvo, ainda não aplicado</h3>
-  <p class=evidencia>$quais</p>
-  <p class=acao>Aplicar recria o container com <code>./dlb.sh prod up</code>.
-  <code>restart</code> não relê o `.env` — por isso não existe esse botão aqui.</p>
+            """<article class="gestor-bar nivel-atencao faixa faixa-atencao">
+  <div class="gestor-copy">
+    <div class="gestor-head"><h3 class="gestor-titulo">Salvo, ainda não aplicado</h3></div>
+    <p class="gestor-evidencia evidencia">$quais</p>
+    <p class="gestor-acao acao">Aplicar recria o container com <code>./dlb.sh prod up</code>.
+    <code>restart</code> não relê o `.env` — por isso não existe esse botão aqui.</p>
+  </div>
 </article>""",
             quais=", ".join(
                 d["chave"]
@@ -1527,7 +2168,8 @@ def _view_config(estado: Estado, aviso: Raw = Raw(""), erros: tuple = ()) -> str
         Raw("")
         if not erros
         else substituir(
-            "<article class='faixa faixa-alerta'><h3>Nada foi salvo</h3>$lista</article>",
+            '<article class="gestor-bar nivel-alerta faixa faixa-alerta">'
+            '<div class="gestor-copy"><h3 class="gestor-titulo">Nada foi salvo</h3>$lista</div></article>',
             lista=lista(erros),
         )
     )
@@ -1536,8 +2178,9 @@ def _view_config(estado: Estado, aviso: Raw = Raw(""), erros: tuple = ()) -> str
         Raw("")
         if not dados["duplicadas"]
         else substituir(
-            "<article class='faixa faixa-alerta'><p>Chave repetida no arquivo: $quais. "
-            "A primeira ocorrência é a que vale; salvar aqui remove a duplicata.</p></article>",
+            '<article class="gestor-bar nivel-alerta faixa faixa-alerta"><div class="gestor-copy">'
+            "<p class=gestor-evidencia>Chave repetida no arquivo: $quais. "
+            "A primeira ocorrência é a que vale; salvar aqui remove a duplicata.</p></div></article>",
             quais=", ".join(
                 f"{k} (linhas {', '.join(map(str, v))})" for k, v in dados["duplicadas"].items()
             ),
@@ -1548,35 +2191,60 @@ def _view_config(estado: Estado, aviso: Raw = Raw(""), erros: tuple = ()) -> str
         Raw("")
         if not dados["tem_backup"]
         else substituir(
-            """<form method=post action="/config/desfazer" class=acoes>
+            """<form method=post action="/config/desfazer" class="acoes">
   <input type=hidden name=csrf value="$csrf">
-  <button type=submit class=secundario>desfazer (volta o .env do backup)</button>
+  <button type=submit class="secundario">desfazer (volta o .env do backup)</button>
 </form>""",
             csrf=estado.csrf,
         )
     )
 
-    corpo = substituir(
-        """<h1>Configuração</h1>
-<p class=detalhe>Escrevendo em <code>$env_path</code>. O arquivo é a intenção; o
-container é o que está valendo. Segredo é write-only: some da tela e não volta.</p>
-$aviso
-$faixa_erros
-$faixa_dup
-$faixa_pendente
-<form method=post action="/config/salvar">
-  <input type=hidden name=csrf value="$csrf">
-  $grupos
-  <div class=acoes>
-    <button type=submit>salvar no .env</button>
-  </div>
-</form>
-<form method=post action="/config/aplicar" class=acoes>
+    card_acoes_container = bento_card(
+        "Aplicar & Backup",
+        substituir(
+            """<form method=post action="/config/aplicar" class="acoes">
   <input type=hidden name=csrf value="$csrf">
   <button type=submit $desabilitado>aplicar (recria o container)</button>
-  <span class=ajuda>$quantas$efeito</span>
+  <span class="ajuda">$quantas$efeito</span>
 </form>
 $desfazer""",
+            csrf=estado.csrf,
+            desabilitado=Raw("") if dados["pendentes"] else Raw("disabled"),
+            quantas=(
+                f"{len(dados['pendentes'])} chave(s) esperando"
+                if dados["pendentes"]
+                else "nada pendente"
+            ),
+            efeito=_efeito_do_aplicar(dados),
+            desfazer=desfazer,
+        ),
+        nota="salvo ≠ aplicado",
+        classe="config-actions",
+    )
+
+    corpo = substituir(
+        """<div class="page-stack">
+  <div class="page-head">
+    <h1>Configuração</h1>
+    <p class="detalhe">Escrevendo em <code>$env_path</code>. O arquivo é a intenção; o
+    container é o que está valendo. Segredo é write-only: some da tela e não volta.</p>
+  </div>
+  $aviso
+  $faixa_erros
+  $faixa_dup
+  $faixa_pendente
+  <form method=post action="/config/salvar" class="page-stack">
+    <input type=hidden name=csrf value="$csrf">
+    $grupos
+    <section class="bento-card config-actions">
+      <div class="card-head"><h3 class="card-title">Salvar alterações</h3><span class="card-note">escrita atômica + backup .env.bak</span></div>
+      <div class="acoes">
+        <button type=submit>salvar no .env</button>
+      </div>
+    </section>
+  </form>
+  $card_acoes_container
+</div>""",
         env_path=dados["env_path"],
         aviso=aviso,
         faixa_erros=faixa_erros,
@@ -1584,14 +2252,7 @@ $desfazer""",
         faixa_pendente=faixa_pendente,
         csrf=estado.csrf,
         grupos=juntar(grupos, ""),
-        desabilitado=Raw("") if dados["pendentes"] else Raw("disabled"),
-        quantas=(
-            f"{len(dados['pendentes'])} chave(s) esperando"
-            if dados["pendentes"]
-            else "nada pendente"
-        ),
-        efeito=_efeito_do_aplicar(dados),
-        desfazer=desfazer,
+        card_acoes_container=card_acoes_container,
     )
     return _pagina(estado, "Configuração", corpo, ativo="/config")
 
@@ -1637,15 +2298,15 @@ def _view_acervo(estado: Estado, consulta: dict) -> str:
 
     termo, triagem, categoria = um("q"), um("triagem"), um("categoria")
     entradas = estado.links()
-    dados = resumo(entradas)
+    dados = estado.resumo_de(entradas)
     achados = filtrar(entradas, termo=termo, triagem=triagem, categoria=categoria)
 
     facetas = juntar(
         [
             substituir(
-                '<a href="$href" class="$classe">$rotulo ($n)</a>',
+                '<a href="$href" class="seg-btn $classe">$rotulo ($n)</a>',
                 href=f"/acervo?triagem={t}" if t else "/acervo",
-                classe="ativo" if triagem == t else "",
+                classe="ativo is-active" if triagem == t else "",
                 rotulo=t or "todas",
                 n=n,
             )
@@ -1669,33 +2330,55 @@ def _view_acervo(estado: Estado, consulta: dict) -> str:
         for e in reversed(achados[-300:])
     ]
 
-    corpo = substituir(
-        """<h1>Acervo</h1>
-<p class=detalhe>$total notas em <code>50_LINKS/</code>. O vault é a verdade: isto
-é leitura sob demanda, sem índice em banco.</p>
-$aviso
-<form method=get action="/acervo" class=busca>
+    quantos = (
+        f"{len(achados)} nota(s) no filtro"
+        + (" · mostrando as 300 mais recentes" if len(achados) > 300 else "")
+    )
+    card_busca = bento_card(
+        "Busca e facetas",
+        substituir(
+            """<form method=get action="/acervo" class="busca">
   <input type=search name=q value="$termo" placeholder="título, resumo, domínio, conceito…">
   <input type=hidden name=triagem value="$triagem">
   <button type=submit>buscar</button>
 </form>
-<nav class=filtros>$facetas</nav>
-<p class=detalhe>$quantos</p>
-$tabela""",
+<div class="acervo-bar">
+  <nav class="filtros seg-group" aria-label="Filtrar por triagem">$facetas</nav>
+  <a href="/app/" class="pend-btn">Abrir no Explorador /app/ ↗</a>
+</div>""",
+            termo=termo,
+            triagem=triagem,
+            facetas=facetas,
+        ),
+        nota=f"{dados['total']} notas em 50_LINKS/",
+    )
+    card_notas = bento_card(
+        "Notas do acervo",
+        rolagem(
+            tabela(
+                ["dia", "título", "domínio", "categoria", "triagem (edita)", "nota"],
+                linhas,
+                vazio="Nenhuma nota com esse filtro.",
+            )
+        ),
+        nota=quantos,
+    )
+
+    corpo = substituir(
+        """<div class="page-stack">
+  <div class="page-head">
+    <h1>Acervo</h1>
+    <p class="detalhe">$total notas em <code>50_LINKS/</code>. O vault é a verdade: isto
+    é leitura sob demanda, sem índice em banco.</p>
+  </div>
+  $aviso
+  $card_busca
+  $card_notas
+</div>""",
         total=dados["total"],
         aviso=estado.pegar_aviso(),
-        termo=termo,
-        triagem=triagem,
-        facetas=facetas,
-        quantos=(
-            f"{len(achados)} nota(s) no filtro"
-            + (" · mostrando as 300 mais recentes" if len(achados) > 300 else "")
-        ),
-        tabela=tabela(
-            ["dia", "título", "domínio", "categoria", "triagem (edita)", "nota"],
-            linhas,
-            vazio="Nenhuma nota com esse filtro.",
-        ),
+        card_busca=card_busca,
+        card_notas=card_notas,
     )
     return _pagina(estado, "Acervo", corpo, ativo="/acervo")
 
@@ -1765,6 +2448,17 @@ class Handler(BaseHTTPRequestHandler):
             self._entrar(
                 {k: v[0] if v else "" for k, v in parse_qs(corpo_bruto, keep_blank_values=True).items()}
             )
+            return
+        if rota == "/api/auth/nostr/entrar":
+            try:
+                corpo_bruto = self._ler_corpo()
+            except ValueError as exc:
+                self._json({"ok": False, "erro": str(exc)}, True, codigo=413)
+                return
+            if not self._origem_confiavel():
+                self._json(self._diagnostico_de_origem(), True, codigo=403)
+                return
+            self._entrar_nostr_post(corpo_bruto)
             return
         if not self._autorizado():
             self._json({"erro": "não autenticado"}, True, codigo=401)
@@ -2058,15 +2752,9 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return estado.sessao_valida(self._cookie_sessao())
 
-    def _entrar(self, campos: dict) -> None:
-        sessao = self.estado.entrar(campos.get("token", ""))
-        if sessao is None:
-            # Sem dizer se o token existe ou está errado, e sem tela de "tente
-            # de novo" que conte tentativas: são dados que só ajudam quem adivinha.
-            self._html(_view_login(self.estado, "Token não aceito."), True, codigo=401)
-            return
+    def _enviar_cookie_redirect(self, sessao: str, destino: str = "/") -> None:
         self.send_response(303)
-        self.send_header("Location", "/")
+        self.send_header("Location", destino)
         self.send_header(
             "Set-Cookie",
             # `HttpOnly`: JavaScript não lê, então um XSS não rouba a sessão.
@@ -2075,7 +2763,186 @@ class Handler(BaseHTTPRequestHandler):
             f"{COOKIE}={sessao}; HttpOnly; SameSite=Strict; Path=/",
         )
         self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
+
+    def _entrar(self, campos: dict) -> None:
+        sessao = self.estado.entrar(campos.get("token", ""))
+        if sessao is None:
+            # Sem dizer se o token existe ou está errado, e sem tela de "tente
+            # de novo" que conte tentativas: são dados que só ajudam quem adivinha.
+            self._html(_view_login(self.estado, "Token não aceito."), True, codigo=401)
+            return
+        self._enviar_cookie_redirect(sessao, "/")
+
+    def _api_auth_nostr_desafio(self, corpo: bool) -> None:
+        host = self.headers.get("Host") or ""
+        desafio = self.estado.criar_desafio_nostr(host=host)
+        if desafio is None:
+            self._json(
+                {
+                    "ok": False,
+                    "habilitado": False,
+                    "erro": "Módulo nostr_auth indisponível neste servidor.",
+                },
+                corpo,
+                codigo=503,
+            )
+            return
+        self._json(
+            {
+                "ok": True,
+                "habilitado": self.estado.nostr_habilitado,
+                "challenge": desafio["challenge"],
+                "ttl_s": desafio["ttl_s"],
+                "evento": desafio["evento"],
+                "callback_path": "/entrar/amber",
+            },
+            corpo,
+        )
+
+    def _entrar_nostr_post(self, corpo_bruto: str) -> None:
+        content_type = (self.headers.get("Content-Type") or "").lower()
+        eh_json = "application/json" in content_type
+        evento = None
+        if eh_json:
+            try:
+                bruto = json.loads(corpo_bruto or "{}")
+            except json.JSONDecodeError:
+                self._json({"ok": False, "erro": "JSON inválido"}, True, codigo=400)
+                return
+            if isinstance(bruto, dict):
+                ev = bruto.get("evento")
+                if ev is None:
+                    ev = bruto.get("event")
+                if ev is None and {"pubkey", "sig", "kind"}.issubset(bruto.keys()):
+                    ev = bruto
+                if isinstance(ev, str):
+                    try:
+                        ev = json.loads(ev)
+                    except json.JSONDecodeError:
+                        ev = None
+                if isinstance(ev, dict):
+                    evento = ev
+        else:
+            campos = {
+                k: v[0] if v else ""
+                for k, v in parse_qs(corpo_bruto, keep_blank_values=True).items()
+            }
+            ev_txt = (campos.get("evento") or campos.get("event") or "").strip()
+            if ev_txt:
+                try:
+                    ev = json.loads(ev_txt)
+                    if isinstance(ev, dict):
+                        evento = ev
+                except json.JSONDecodeError:
+                    evento = None
+
+        if not isinstance(evento, dict):
+            motivo = "Evento Nostr ausente ou JSON inválido."
+            if eh_json:
+                self._json({"ok": False, "erro": motivo}, True, codigo=401)
+            else:
+                self._html(_view_login(self.estado, motivo), True, codigo=401)
+            return
+
+        sessao, npub, motivo = self.estado.entrar_nostr(
+            evento, host=self.headers.get("Host") or ""
+        )
+        if sessao is None:
+            if eh_json:
+                self._json({"ok": False, "erro": motivo}, True, codigo=401)
+            else:
+                self._html(_view_login(self.estado, motivo), True, codigo=401)
+            return
+
+        if eh_json:
+            cookie_hdr = f"{COOKIE}={sessao}; HttpOnly; SameSite=Strict; Path=/"
+            self._json(
+                {"ok": True, "npub": npub},
+                True,
+                codigo=200,
+                extras={"Set-Cookie": cookie_hdr},
+            )
+        else:
+            self._enviar_cookie_redirect(sessao, "/")
+
+    def _entrar_amber(self, consulta: dict, corpo: bool) -> None:
+        ev_txt = (
+            (consulta.get("event") or consulta.get("evento") or [""])[0].strip()
+        )
+        evento = None
+        if ev_txt:
+            try:
+                parsed = json.loads(ev_txt)
+                if isinstance(parsed, dict):
+                    evento = parsed
+            except json.JSONDecodeError:
+                evento = None
+        if evento is None:
+            self._html(
+                _view_login(self.estado, "Evento retornado pelo Amber ausente ou inválido."),
+                corpo,
+                codigo=401,
+            )
+            return
+        sessao, _npub, motivo = self.estado.entrar_nostr(
+            evento, host=self.headers.get("Host") or ""
+        )
+        if sessao is None:
+            self._html(_view_login(self.estado, motivo), corpo, codigo=401)
+            return
+        self._enviar_cookie_redirect(sessao, "/")
+
+    def _api_painel_fragmentos(self, consulta: dict, corpo: bool) -> None:
+        bruto_r = (consulta.get("r") or [""])[0].strip()
+        if bruto_r:
+            pedidas = [p.strip() for p in bruto_r.split(",") if p.strip()]
+            invalidas = [p for p in pedidas if p not in REGIOES_DASHBOARD]
+            if invalidas:
+                self._json(
+                    {
+                        "erro": f"região inválida: {', '.join(invalidas)}",
+                        "regioes_validas": list(REGIOES_DASHBOARD),
+                    },
+                    corpo,
+                    codigo=400,
+                )
+                return
+        else:
+            pedidas = list(REGIOES_CORPO_DASHBOARD)
+
+        snap = self.estado.instantaneo()
+        versoes = self.estado.versoes_dominio(snap=snap)
+        chave_etag = json.dumps(
+            {"r": pedidas, "v": versoes}, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        etag = f'"{hashlib.sha256(chave_etag).hexdigest()[:16]}"'
+        if _etag_bate(self.headers.get("If-None-Match") or "", etag):
+            self._responder(
+                304,
+                b"",
+                "application/json; charset=utf-8",
+                corpo=False,
+                extras={"ETag": etag},
+                cache_control="no-store",
+            )
+            return
+
+        regioes_raw, _d, _s = _regioes_dashboard(self.estado, quais=pedidas, snap=snap)
+        payload = {
+            "versoes": versoes,
+            "regioes": {nome: str(regioes_raw[nome]) for nome in pedidas if nome in regioes_raw},
+        }
+        bruto = json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+        self._responder(
+            200,
+            bruto,
+            "application/json; charset=utf-8",
+            corpo,
+            extras={"ETag": etag},
+            cache_control="no-store",
+        )
 
     def _despachar(self, corpo: bool) -> None:
         alvo = urlparse(self.path)
@@ -2087,9 +2954,13 @@ class Handler(BaseHTTPRequestHandler):
                 codigo=421,
             )
             return
-        # O CSS e o JS ficam abertos: a tela de login precisa deles, e não há nada
-        # neles que não esteja no repositório.
-        if not rota.startswith("/static/") and not self._autorizado():
+        # O CSS, o JS e os endpoints públicos de desafio/callback Nostr ficam abertos
+        # antes da sessão existir.
+        rota_aberta = (
+            rota.startswith("/static/")
+            or rota in {"/api/auth/nostr/desafio", "/entrar/amber"}
+        )
+        if not rota_aberta and not self._autorizado():
             if rota.startswith("/api/"):
                 self._json({"erro": "não autenticado"}, corpo, codigo=401)
             else:
@@ -2104,6 +2975,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._html(_view_painel(self.estado), corpo)
             elif rota == "/api/dashboard":
                 self._json(self.estado.dashboard(), corpo)
+            elif rota == "/api/painel/fragmentos":
+                self._api_painel_fragmentos(consulta, corpo)
+            elif rota == "/api/auth/nostr/desafio":
+                self._api_auth_nostr_desafio(corpo)
+            elif rota == "/entrar/amber":
+                self._entrar_amber(consulta, corpo)
             elif rota == "/api/ao-vivo":
                 self._ao_vivo()
             elif rota == "/execucoes":
@@ -2141,6 +3018,7 @@ class Handler(BaseHTTPRequestHandler):
                         "areas": list(AREAS),
                         "triagens": list(TRIAGENS),
                         "exige_token": self.estado.exige_token,
+                        "nostr_habilitado": self.estado.nostr_habilitado,
                         "build": info_build(),
                     },
                     corpo,
@@ -2247,15 +3125,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.sse_abertos -= 1           # type: ignore[attr-defined]
 
     def _pulso(self) -> dict:
-        estado = self.estado
-        bat = estado.heartbeats()
-        return {
-            "versao": estado.versao_do_acervo(),
-            "hb_sync": bat["sync"],
-            "hb_responder": bat["responder"],
-            "lock": (estado.lock() or {}).get("comando"),
-            "chat_ocupado": estado.chat.ocupado,
-        }
+        return self.estado.pulso()
 
     def _triar(self, campos: dict) -> None:
         estado = self.estado
@@ -2468,7 +3338,7 @@ class Handler(BaseHTTPRequestHandler):
             {
                 "total": len(entradas),
                 "no_filtro": len(achados),
-                "resumo": resumo(entradas),
+                "resumo": self.estado.resumo_de(entradas),
                 "links": [self._serializar_link(e) for e in recortado],
             },
             corpo,
@@ -2545,13 +3415,19 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------- respostas
 
     def _responder(
-        self, codigo: int, dados: bytes, tipo: str, corpo: bool = True, extras: dict | None = None
+        self,
+        codigo: int,
+        dados: bytes,
+        tipo: str,
+        corpo: bool = True,
+        extras: dict | None = None,
+        cache_control: str = "no-store",
     ) -> None:
         self.send_response(codigo)
         self.send_header("Content-Type", tipo)
         self.send_header("Content-Length", str(len(dados)))
         # O painel mostra estado agora. Cache aqui produz tela mentindo.
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         # `same-origin`, não `no-referrer`. A diferença não é estética: com
         # `no-referrer` o navegador não manda `Referer` **e** serializa a origem
@@ -2573,22 +3449,49 @@ class Handler(BaseHTTPRequestHandler):
         for chave, valor in (extras or {}).items():
             self.send_header(chave, valor)
         self.end_headers()
-        if corpo:
+        if corpo and codigo != 304:
             self.wfile.write(dados)
 
     def _html(self, texto: str, corpo: bool, codigo: int = 200) -> None:
         self._responder(codigo, texto.encode("utf-8"), "text/html; charset=utf-8", corpo)
 
-    def _json(self, dados: object, corpo: bool, codigo: int = 200) -> None:
+    def _json(
+        self,
+        dados: object,
+        corpo: bool,
+        codigo: int = 200,
+        extras: dict | None = None,
+    ) -> None:
         bruto = json.dumps(dados, ensure_ascii=False, indent=2, default=str).encode("utf-8")
-        self._responder(codigo, bruto, "application/json; charset=utf-8", corpo)
+        self._responder(
+            codigo, bruto, "application/json; charset=utf-8", corpo, extras=extras
+        )
 
     def _estatico(self, nome: str, corpo: bool) -> None:
         tipo = ARQUIVOS_ESTATICOS.get(nome)
         if tipo is None:
             self._json({"erro": "arquivo inexistente", "arquivo": nome}, corpo, codigo=404)
             return
-        self._responder(200, (ESTATICOS / nome).read_bytes(), tipo, corpo)
+        dados = (ESTATICOS / nome).read_bytes()
+        etag = f'"{hashlib.sha256(dados).hexdigest()[:16]}"'
+        if _etag_bate(self.headers.get("If-None-Match") or "", etag):
+            self._responder(
+                304,
+                b"",
+                tipo,
+                corpo=False,
+                extras={"ETag": etag},
+                cache_control="no-cache",
+            )
+            return
+        self._responder(
+            200,
+            dados,
+            tipo,
+            corpo,
+            extras={"ETag": etag},
+            cache_control="no-cache",
+        )
 
     def _frontend(self, nome: str, corpo: bool) -> None:
         tipo = ARQUIVOS_FRONTEND.get(nome)
@@ -2600,6 +3503,23 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"erro": "frontend indisponível", "arquivo": nome}, corpo, codigo=404)
             return
         self._responder(200, caminho.read_bytes(), tipo, corpo)
+
+
+def _etag_bate(if_none_match: str, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    alvo = etag.strip()
+    if alvo.startswith("W/"):
+        alvo = alvo[2:].strip()
+    for parte in if_none_match.split(","):
+        limpo = parte.strip()
+        if limpo == "*":
+            return True
+        if limpo.startswith("W/"):
+            limpo = limpo[2:].strip()
+        if limpo == alvo:
+            return True
+    return False
 
 
 def _inteiro(consulta: dict, nome: str, padrao: int) -> int:
@@ -2653,11 +3573,12 @@ def construir(cfg: Config, host: str = "127.0.0.1", porta: int = 8765, silencios
     Com token ainda falta TLS, e o aviso na subida diz isso — token em HTTP puro só
     é aceitável dentro de rede já criptografada, como uma tailnet.
     """
-    if host not in LOOPBACK and not cfg.painel_token:
+    tem_auth = bool(cfg.painel_token or getattr(cfg, "painel_nostr_npubs", ()))
+    if host not in LOOPBACK and not tem_auth:
         raise Erro(
-            f"host {host!r} não é loopback e `PAINEL_TOKEN` está vazio. Sem token, quem "
-            "alcança a porta entra. Defina PAINEL_TOKEN no .env, ou use "
-            "`ssh -N -L 8765:127.0.0.1:8765` e continue em loopback."
+            f"host {host!r} não é loopback e `PAINEL_TOKEN` (nem `PAINEL_NOSTR_NPUBS`) está definido. "
+            "Sem autenticação, quem alcança a porta entra. Defina PAINEL_TOKEN ou "
+            "PAINEL_NOSTR_NPUBS no .env, ou use `ssh -N -L 8765:127.0.0.1:8765` e continue em loopback."
         )
     servidor = ThreadingHTTPServer((host, porta), Handler)
     servidor.estado = Estado(cfg)          # type: ignore[attr-defined]
@@ -2672,15 +3593,21 @@ def servir(cfg: Config, host: str = "127.0.0.1", porta: int = 8765) -> int:
     servidor = construir(cfg, host, porta)
     endereco = f"http://{host}:{servidor.server_port}"
     print(f"Painel em {endereco} — vault {cfg.vault_path}")
-    if cfg.painel_token:
-        print("Autenticação: PAINEL_TOKEN definido — o painel vai pedir o token.")
-        if host not in LOOPBACK:
+    nostr_npubs = getattr(cfg, "painel_nostr_npubs", ())
+    if cfg.painel_token or nostr_npubs:
+        modos = []
+        if cfg.painel_token:
+            modos.append("PAINEL_TOKEN")
+        if nostr_npubs:
+            modos.append(f"PAINEL_NOSTR_NPUBS ({len(nostr_npubs)} chave(s))")
+        print(f"Autenticação: {' + '.join(modos)} — o painel vai pedir login.")
+        if host not in LOOPBACK and cfg.painel_token:
             print(
                 "AVISO: sem TLS o token viaja em texto puro. Só faça isso dentro de "
                 "rede criptografada (tailnet) ou atrás de um proxy com TLS."
             )
     else:
-        print("Sem autenticação (PAINEL_TOKEN vazio) — por isso só em loopback.")
+        print("Sem autenticação (PAINEL_TOKEN e PAINEL_NOSTR_NPUBS vazios) — por isso só em loopback.")
     print("Ctrl-C para parar.")
 
     # SIGTERM é como o systemd para o serviço, e sinal **não é exceção**: sem este

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Protótipo Gráfico · Reestruturação do Painel Operacional (/)</title>
+  <link rel="stylesheet" href="cockpit.css">
+</head>
+<body>
+  <aside class="demo-dock" aria-label="Controles da demonstração gráfica">
+    <div class="demo-dock-inner">
+      <div class="demo-brand">
+        <span class="demo-pill">PROPOSTA DE REESTRUTURAÇÃO</span>
+        <strong>Painel Operacional <code>/</code></strong>
+        <span class="demo-sub">Codex (Design &amp; UX) + Claude (Eficiência &amp; SSE Parcial)</span>
+      </div>
+
+      <div class="demo-controls">
+        <div class="seg-group" role="group" aria-label="Modo de visualização">
+          <button type="button" class="seg-btn is-active" data-view="depois">Novo Cockpit</button>
+          <button type="button" class="seg-btn" data-view="antes">Clássico (Antes)</button>
+          <button type="button" class="seg-btn" data-view="comparar">Antes × Depois</button>
+        </div>
+
+        <div class="seg-group" role="group" aria-label="Cenário operacional">
+          <button type="button" class="seg-btn is-active" data-cenario="saudavel">Saudável</button>
+          <button type="button" class="seg-btn" data-cenario="atencao">Atenção</button>
+          <button type="button" class="seg-btn" data-cenario="alerta">Alerta</button>
+        </div>
+
+        <div class="seg-group" role="group" aria-label="Tema visual">
+          <button type="button" class="seg-btn is-active" data-tema="dark">Obsidian</button>
+          <button type="button" class="seg-btn" data-tema="light">Studio Paper</button>
+          <button type="button" class="seg-btn" data-tema="system">Sistema</button>
+        </div>
+
+        <div class="demo-actions">
+          <button type="button" class="demo-action-btn" id="btn-simular-sse" title="Simula uma nova nota chegando via SSE parcial sem recarregar a página">
+            ⚡ Simular SSE (+1 nota)
+          </button>
+          <button type="button" class="demo-action-btn is-ghost" id="btn-inspecionar-regioes" aria-pressed="false" title="Destaca as regiões parciais data-regiao definidas no plano do Claude">
+            Regiões SSE
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="demo-telemetry-bar" id="demo-telemetry-bar" aria-live="polite">
+      <span class="dt-chip">Zero CDN · CSP Estrita</span>
+      <span class="dt-chip">SVGs Servidor (invariantes preservados)</span>
+      <span class="dt-chip">I/O por GET /: runs 5→1 · .env 2→1 · stat 2→1</span>
+      <span class="dt-log" id="sse-log">Pronto — clique em “⚡ Simular SSE (+1 nota)” para testar atualização parcial sem reload.</span>
+    </div>
+  </aside>
+
+  <div class="stage" id="stage" data-mode="depois">
+    <div class="stage-pane stage-pane-antes" id="pane-antes" hidden>
+      <div class="pane-banner pane-banner-antes">
+        <span>ANTES · Layout atual em produção (<code>/</code> clássico)</span>
+        <span>Grade uniforme · sem faixa de saúde · pendências misturadas · reload total</span>
+      </div>
+      <div class="antes-shell" id="mount-antes"></div>
+    </div>
+
+    <div class="stage-pane stage-pane-depois" id="pane-depois">
+      <div class="pane-banner pane-banner-depois">
+        <span>DEPOIS · LinkBrain Operational Cockpit (proposta v2)</span>
+        <span>Bento assimétrico · Obsidian/Studio Paper · SVGs refinados · SSE parcial por região</span>
+      </div>
+      <div class="depois-shell" id="mount-depois"></div>
+    </div>
+  </div>
+
+  <script src="dados-demo.js"></script>
+  <script src="cockpit.js"></script>
+</body>
+</html>
