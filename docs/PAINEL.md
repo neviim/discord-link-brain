@@ -583,4 +583,38 @@ Além do `PAINEL_TOKEN` clássico, o painel aceita login criptográfico via Nost
    - **Amber (Android · NIP-55):** abre `nostrsigner:` com um desafio `kind 22242` de uso único (TTL 5 min) e retorna autenticado via `/entrar/amber?event=...`.
    - **Extensão Nostr no navegador (NIP-07):** assina o desafio diretamente via `window.nostr.signEvent` e envia para `POST /api/auth/nostr/entrar`.
    - **Fluxo manual (Desktop → Celular):** gera o JSON do desafio para assinar no Amber e colar de volta no formulário.
+   - **QR do Nostr Connect (NIP-46):** o painel mostra um QR `nostrconnect://`; o Amber lê, conecta no **relay embutido do próprio painel** e assina o desafio. Detalhes abaixo.
    - **Token clássico (`PAINEL_TOKEN`):** permanece ativo em paralelo como fallback.
+
+### Login por QR (Nostr Connect · NIP-46, relay embutido)
+
+Pensado para o caso "painel aberto no computador, chave no celular": em vez de copiar
+e colar JSON, o Amber lê um QR.
+
+1. Na tela de login, **Mostrar QR para o Amber** chama `GET /api/auth/nostr/connect/novo`.
+   O painel gera uma chave **efêmera** (só em memória, descartada ao fim) e um segredo, e
+   devolve o QR (SVG gerado em `dlb/qr.py`, sem biblioteca) de
+   `nostrconnect://<chave-efêmera>?relay=ws://<host-do-painel>/nostr-relay&secret=…&perms=sign_event:22242`.
+2. No Amber: **+ / Conectar app**, ler o QR. O Amber conecta no relay `ws://…/nostr-relay`
+   — que é o próprio painel — e responde ao `connect` com o segredo (NIP-44, `dlb/nip44.py`).
+3. O painel confere o segredo, pede `sign_event` de um desafio kind 22242 e valida o evento
+   assinado pelo mesmo caminho dos outros logins (assinatura, uso único, domínio e
+   `PAINEL_NOSTR_NPUBS`).
+4. O navegador consulta `GET /api/auth/nostr/connect/estado?id=…` a cada 1,5 s; quando a
+   fase vira `ok`, essa resposta traz o cookie de sessão (uma única vez) e a página abre.
+
+**Por que o relay é embutido:** nada sai da rede de casa — nenhum relay público vê chaves
+públicas ou horários de login, e não há container a mais. O relay (`dlb/nostr_connect.py`)
+não é de uso geral: só aceita kind 24133 endereçado a uma sessão de login viva (o filtro
+barato roda antes de verificar assinatura), guarda eventos por no máximo 10 min, aceita até
+8 conexões e derruba conexão ociosa (5 min) ou longa (15 min).
+
+**Limitações conhecidas:**
+
+- O celular precisa alcançar o painel pelo **mesmo endereço** que o navegador usa (o QR leva
+  o `Host` da página). Abrindo o painel por `127.0.0.1`, o QR não serve ao celular — abra por
+  `http://192.168.15.10:8765`.
+- O painel roda em HTTP, então o relay é `ws://` (sem TLS). O Android pode recusar conexão
+  sem TLS em alguns apps; se o Amber não conectar, o caminho é pôr o painel atrás de um proxy
+  TLS (o relay vira `wss://` sozinho com `X-Forwarded-Proto: https`).
+- O QR vale 5 minutos; depois disso é só gerar outro.

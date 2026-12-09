@@ -195,6 +195,15 @@ def verificar_schnorr(pubkey_hex: str, msg32: bytes, sig_hex: str) -> bool:
     return True
 
 
+def assinar_schnorr(privkey_int: int, msg32: bytes) -> tuple[str, str]:
+    """Assinatura BIP-340 para uso real: `aux_rand` vem do CSPRNG.
+
+    Usada pelo Nostr Connect (`nostr_connect.py`), em que o painel assina os
+    próprios pedidos kind 24133 com uma chave efêmera.
+    """
+    return assinar_schnorr_teste(privkey_int, msg32, secrets.token_bytes(32))
+
+
 def assinar_schnorr_teste(
     privkey_int: int,
     msg32: bytes,

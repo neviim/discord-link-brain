@@ -650,6 +650,117 @@
     }
   }
 
+  // ------------------------- 5) Nostr Connect por QR (NIP-46, relay embutido)
+
+  function iniciarNostrConnect() {
+    var btn = document.getElementById("btn-nostr-connect");
+    var area = document.getElementById("nostr-connect-area");
+    if (!btn || !area) return;
+    var img = document.getElementById("nostr-connect-qr");
+    var link = document.getElementById("nostr-connect-link");
+    var btnCopiar = document.getElementById("btn-nostr-connect-copiar");
+    var statusEl = document.getElementById("nostr-status");
+    var sessaoAtual = null;
+    var temporizador = null;
+    var uriAtual = "";
+
+    function status(msg, tipo) {
+      if (!statusEl) return;
+      statusEl.className = "auth-status" + (tipo ? " is-" + tipo : "");
+      statusEl.textContent = msg || "";
+    }
+
+    function parar() {
+      if (temporizador) window.clearTimeout(temporizador);
+      temporizador = null;
+      sessaoAtual = null;
+    }
+
+    function consultar(id) {
+      if (id !== sessaoAtual) return;
+      window
+        .fetch("/api/auth/nostr/connect/estado?id=" + encodeURIComponent(id), {
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        })
+        .then(function (resp) { return resp.json(); })
+        .then(function (dados) {
+          if (id !== sessaoAtual) return;
+          var fase = dados && dados.fase;
+          if (fase === "ok") {
+            parar();
+            status("Autenticado pelo Amber! Abrindo o painel...", "ok");
+            window.location.assign("/");
+            return;
+          }
+          if (fase === "erro" || fase === "expirado") {
+            parar();
+            area.hidden = true;
+            btn.disabled = false;
+            status(
+              fase === "erro"
+                ? (dados.erro || "O login pelo Amber falhou.")
+                : "O QR expirou. Clique de novo para gerar outro.",
+              "erro"
+            );
+            return;
+          }
+          if (fase === "conectado") {
+            status("Amber conectado. Aprove a assinatura do login no celular...", "info");
+          }
+          temporizador = window.setTimeout(function () { consultar(id); }, 1500);
+        })
+        .catch(function () {
+          if (id !== sessaoAtual) return;
+          temporizador = window.setTimeout(function () { consultar(id); }, 3000);
+        });
+    }
+
+    btn.addEventListener("click", function () {
+      parar();
+      btn.disabled = true;
+      status("Gerando QR de conexão...", "info");
+      window
+        .fetch("/api/auth/nostr/connect/novo", {
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        })
+        .then(function (resp) {
+          return resp.json().then(function (dados) {
+            if (!resp.ok || !dados || !dados.ok) {
+              throw new Error((dados && dados.erro) || "Não foi possível gerar o QR.");
+            }
+            return dados;
+          });
+        })
+        .then(function (dados) {
+          uriAtual = dados.uri;
+          if (img) img.src = dados.qr;
+          if (link) link.href = dados.uri;
+          area.hidden = false;
+          btn.disabled = false;
+          btn.textContent = "Gerar outro QR";
+          status("Leia o QR com o Amber. Ele vale por " + Math.round((dados.ttl_s || 300) / 60) + " minutos.", "info");
+          sessaoAtual = dados.id;
+          temporizador = window.setTimeout(function () { consultar(dados.id); }, 1500);
+        })
+        .catch(function (err) {
+          btn.disabled = false;
+          status(err && err.message ? err.message : "Falha ao gerar o QR.", "erro");
+        });
+    });
+
+    if (btnCopiar) {
+      btnCopiar.addEventListener("click", function () {
+        if (!uriAtual || !navigator.clipboard) return;
+        navigator.clipboard.writeText(uriAtual).then(
+          function () { status("Link nostrconnect:// copiado.", "ok"); },
+          function () { status("Não consegui copiar; use o QR.", "erro"); }
+        );
+      });
+    }
+  }
+
   // --------------------------------------------------------------- Bootstrap
 
   function iniciar() {
@@ -658,6 +769,7 @@
     montarControleRecargaFallback();
     iniciarAoVivo();
     iniciarAuthNostr();
+    iniciarNostrConnect();
   }
 
   if (document.readyState === "loading") {

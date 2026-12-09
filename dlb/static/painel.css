@@ -1847,6 +1847,67 @@ fieldset.config-group .campo {
   color: var(--acento);
 }
 
+.nostr-connect {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#btn-nostr-connect {
+  min-height: 42px;
+  padding: 9px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--bg-surface);
+  border: 1px solid var(--amber-border);
+  color: var(--text-primary);
+}
+
+#btn-nostr-connect:hover {
+  background: var(--amber-soft);
+  border-color: var(--amber);
+}
+
+.nostr-connect-area {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.nostr-connect-area[hidden] {
+  display: none;
+}
+
+.nostr-connect-qr {
+  width: 240px;
+  height: 240px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  background: #fff;
+  border: 1px solid var(--amber-border);
+  image-rendering: pixelated;
+}
+
+.nostr-connect-ajuda {
+  flex: 1 1 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nostr-connect-ajuda .btn-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--acento);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
 .amber-manual {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);

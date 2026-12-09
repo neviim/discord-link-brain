@@ -59,6 +59,7 @@ try:
     from . import nostr_auth
 except ImportError:  # pragma: no cover — módulo opcional criado em paralelo (Frente A)
     nostr_auth = None  # type: ignore[assignment]
+from . import nostr_connect, ws
 from .acervo import Acervo, filtrar, resumo
 from .config import Config, ConfigError
 from .models import AREAS, CATEGORIAS, TRIAGENS
@@ -125,6 +126,14 @@ SSE_INTERVALO_S = 5.0
 # folga para um usuário com abas abertas; sem teto, aba recarregada mil vezes
 # viraria mil threads.
 SSE_MAXIMO = 4
+
+# Relay embutido do Nostr Connect (`/nostr-relay`). Cada conexão do Amber prende
+# uma thread enquanto está aberta — mesmo raciocínio do teto do SSE. Um login usa
+# uma conexão por alguns segundos; oito é folga para reconexão e várias abas.
+RELAY_MAXIMO = 8
+RELAY_PING_S = 30.0
+RELAY_OCIOSO_S = 300.0     # sem mensagem por 5 min: a sessão de login já expirou
+RELAY_VIDA_S = 900.0       # teto absoluto de uma conexão
 
 VERSAO_APP = "2.0.0"
 _CACHE_BUILD: dict | None = None
@@ -293,6 +302,9 @@ class Estado:
 
         mod_nostr = _modulo_nostr()
         self.desafios_nostr = mod_nostr.GerenciadorDesafios() if mod_nostr is not None else None
+        # Login por QR (NIP-46). O desafio e a validação final são os mesmos do
+        # login NIP-07/NIP-55: o Nostr Connect só muda o caminho até a assinatura.
+        self.connect = nostr_connect.GerenciadorConnect(self.criar_desafio_nostr, self.entrar_nostr)
 
     def _garantir_desafios_nostr(self):
         if self.desafios_nostr is None:
@@ -1638,6 +1650,16 @@ _LOGIN = """<div class="login-wrap">
         <button type="button" id="btn-amber-nip55" class="btn-primario"$nostr_dis>Assinar com Amber (Android · NIP-55)</button>
         <button type="button" id="btn-nostr-nip07" class="btn-secundario"$nostr_dis>Entrar com Extensão Nostr (NIP-07)</button>
       </div>
+      <div class="nostr-connect">
+        <button type="button" id="btn-nostr-connect" class="btn-secundario"$nostr_dis>Mostrar QR para o Amber (Nostr Connect · NIP-46)</button>
+        <div id="nostr-connect-area" class="nostr-connect-area" hidden>
+          <img id="nostr-connect-qr" class="nostr-connect-qr" alt="QR Code de conexão Nostr Connect" width="240" height="240">
+          <div class="nostr-connect-ajuda">
+            <p class="detalhe">No Amber, toque em <strong>+</strong> / <strong>Conectar app</strong> e leia o QR. Depois aprove a assinatura do login. O celular precisa alcançar este painel (mesma rede).</p>
+            <p class="detalhe"><a id="nostr-connect-link" href="#">Abrir no app deste aparelho</a> · <button type="button" id="btn-nostr-connect-copiar" class="btn-link">Copiar link</button></p>
+          </div>
+        </div>
+      </div>
       <details class="amber-manual">
         <summary>Desktop → Celular: assinar manualmente no Amber</summary>
         <div class="amber-manual-body">
@@ -2894,6 +2916,121 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._enviar_cookie_redirect(sessao, "/")
 
+    # ------------------------------------------------ Nostr Connect (NIP-46)
+
+    def _url_relay(self) -> str:
+        """Endereço do relay embutido, como o celular vai enxergar.
+
+        Usa o `Host` que o navegador mandou (já validado por `_host_esperado`):
+        se o navegador alcança o painel por esse nome, o celular na mesma rede
+        também alcança. Atrás de proxy TLS (`X-Forwarded-Proto: https`) vira wss.
+        """
+        host = (self.headers.get("Host") or "").strip()
+        esquema = "wss" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else "ws"
+        return f"{esquema}://{host}/nostr-relay"
+
+    def _api_connect_novo(self, corpo: bool) -> None:
+        if not self.estado.nostr_habilitado:
+            self._json(
+                {"ok": False, "habilitado": False,
+                 "erro": "Login por Nostr não configurado (defina PAINEL_NOSTR_NPUBS no .env)."},
+                corpo,
+                codigo=503,
+            )
+            return
+        sessao = self.estado.connect.criar(self.headers.get("Host") or "", self._url_relay())
+        self._json({"ok": True, **sessao}, corpo)
+
+    def _api_connect_estado(self, consulta: dict, corpo: bool) -> None:
+        sid = (consulta.get("id") or [""])[0]
+        estado = self.estado.connect.consultar(sid)
+        cookie = estado.pop("cookie", "")
+        if cookie:
+            self._json(
+                {"ok": True, **estado},
+                corpo,
+                extras={"Set-Cookie": f"{COOKIE}={cookie}; HttpOnly; SameSite=Strict; Path=/"},
+            )
+            return
+        self._json({"ok": estado["fase"] not in ("erro", "expirado"), **estado}, corpo)
+
+    def _relay_nostr(self, corpo: bool) -> None:
+        """Relay Nostr embutido (WebSocket) — só para o login por QR.
+
+        Público por necessidade: quem conecta é o Amber, que não tem cookie do
+        painel. O que segura a porta aberta é o filtro do relay
+        (`nostr_connect.Relay._validar`: só kind 24133 endereçado a uma sessão de
+        login viva), o teto de conexões e o tempo de vida de cada uma.
+        """
+        if not self.estado.nostr_habilitado:
+            self._json({"erro": "Login por Nostr não configurado"}, corpo, codigo=404)
+            return
+        chave = ws.pedido_valido(self.headers)
+        if chave is None:
+            # GET comum (ou HEAD): uma descrição curta, no espírito do NIP-11.
+            self._json(
+                {"name": "LinkBrain Painel (relay de login)", "supported_nips": [1, 46],
+                 "description": "Relay embutido: aceita só kind 24133 das sessões de login por QR."},
+                corpo,
+            )
+            return
+        with self.server.trava_relay:                       # type: ignore[attr-defined]
+            if self.server.relay_abertos >= RELAY_MAXIMO:   # type: ignore[attr-defined]
+                self._json({"erro": f"máximo de {RELAY_MAXIMO} conexões no relay"}, True, codigo=503)
+                return
+            self.server.relay_abertos += 1                  # type: ignore[attr-defined]
+        try:
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", ws.chave_aceite(chave))
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            self._laco_relay()
+        finally:
+            with self.server.trava_relay:                   # type: ignore[attr-defined]
+                self.server.relay_abertos -= 1              # type: ignore[attr-defined]
+
+    def _laco_relay(self) -> None:
+        conexao_ws = ws.ConexaoWS(self.rfile, self.wfile)
+        relay = self.estado.connect.relay
+        conexao = relay.abrir(conexao_ws.enviar_texto)
+        inicio = ultima = time.monotonic()
+        fim = threading.Event()
+
+        def vigia() -> None:
+            # Leitura bloqueante sem timeout (timeout no socket deixa o arquivo
+            # do `http.server` inutilizável); quem encerra conexão parada ou
+            # velha é esta thread, derrubando o socket por baixo da leitura.
+            while not fim.wait(RELAY_PING_S):
+                agora = time.monotonic()
+                if agora - ultima > RELAY_OCIOSO_S or agora - inicio > RELAY_VIDA_S:
+                    conexao_ws.fechar(1001)
+                    try:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    return
+                try:
+                    conexao_ws.ping()
+                except OSError:
+                    return
+
+        threading.Thread(target=vigia, daemon=True).start()
+        try:
+            while True:
+                texto = conexao_ws.ler_mensagem()
+                ultima = time.monotonic()
+                relay.tratar(conexao, texto)
+        except ws.WSFechado as exc:
+            conexao_ws.fechar(exc.codigo if exc.codigo != 1006 else 1000)
+        except (OSError, ValueError):
+            pass
+        finally:
+            fim.set()
+            relay.fechar(conexao)
+
     def _api_painel_fragmentos(self, consulta: dict, corpo: bool) -> None:
         bruto_r = (consulta.get("r") or [""])[0].strip()
         if bruto_r:
@@ -2958,7 +3095,13 @@ class Handler(BaseHTTPRequestHandler):
         # antes da sessão existir.
         rota_aberta = (
             rota.startswith("/static/")
-            or rota in {"/api/auth/nostr/desafio", "/entrar/amber"}
+            or rota in {
+                "/api/auth/nostr/desafio",
+                "/entrar/amber",
+                "/nostr-relay",
+                "/api/auth/nostr/connect/novo",
+                "/api/auth/nostr/connect/estado",
+            }
         )
         if not rota_aberta and not self._autorizado():
             if rota.startswith("/api/"):
@@ -2981,6 +3124,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._api_auth_nostr_desafio(corpo)
             elif rota == "/entrar/amber":
                 self._entrar_amber(consulta, corpo)
+            elif rota == "/nostr-relay":
+                self._relay_nostr(corpo)
+            elif rota == "/api/auth/nostr/connect/novo":
+                self._api_connect_novo(corpo)
+            elif rota == "/api/auth/nostr/connect/estado":
+                self._api_connect_estado(consulta, corpo)
             elif rota == "/api/ao-vivo":
                 self._ao_vivo()
             elif rota == "/execucoes":
@@ -3584,6 +3733,8 @@ def construir(cfg: Config, host: str = "127.0.0.1", porta: int = 8765, silencios
     servidor.estado = Estado(cfg)          # type: ignore[attr-defined]
     servidor.sse_abertos = 0               # type: ignore[attr-defined]
     servidor.trava_sse = threading.Lock()  # type: ignore[attr-defined]
+    servidor.relay_abertos = 0             # type: ignore[attr-defined]
+    servidor.trava_relay = threading.Lock()  # type: ignore[attr-defined]
     servidor.silencioso = silencioso       # type: ignore[attr-defined]
     servidor.daemon_threads = True
     return servidor
