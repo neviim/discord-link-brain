@@ -152,6 +152,57 @@ services:
         max-size: 10m
         max-file: "5"
 
+  # --------------------------------------------------------------- painel --
+  # Interface web do Painel + Observatório (`/app/`). Roda com o mesmo UID/GID
+  # do vault (1000 no ZimaOS) para gravar triagens, estrelas, `## Minhas notas`
+  # e reclassificações em `50_LINKS/`. Exige `PAINEL_TOKEN` no `.env` por
+  # fazer bind em 0.0.0.0 dentro do container.
+  painel:
+    <<: *endurecimento
+    profiles: ["prod"]
+    container_name: dlb-painel
+    image: discord-link-brain:prod
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: prod
+      args:
+        UID: ${DLB_UID:-1000}
+        GID: ${DLB_GID:-1000}
+    user: "${DLB_UID:-1000}:${DLB_GID:-1000}"
+    restart: unless-stopped
+    command: ["painel", "--host", "0.0.0.0", "--porta", "8765"]
+    ports:
+      - "${PAINEL_PORT:-8765}:8765"
+    env_file:
+      - .env
+    environment:
+      OBSIDIAN_VAULT: /vault
+      TZ: ${TIMEZONE:-UTC}
+      CLAUDE_CONFIG_DIR: /home/dlb/.claude
+      CODEX_HOME: /home/dlb/.codex
+      CLAUDE_BIN: /usr/local/bin/claude
+      CODEX_BIN: /usr/local/bin/codex
+      DLB_MODE: painel
+    volumes:
+      - ${DLB_HOST_VAULT:?rode ./dlb.sh, ou exporte DLB_HOST_VAULT com o caminho absoluto do vault}:/vault
+      - ./.state:/app/.state
+      - ${DLB_CLAUDE_BIN:-./docker/placeholder/claude}:/usr/local/bin/claude:ro
+      - ${DLB_CLAUDE_HOME:-./docker/placeholder/home}:/home/dlb/.claude
+      - ${DLB_CODEX_BIN:-./docker/placeholder/claude}:/usr/local/bin/codex:ro
+      - ${DLB_CODEX_HOME:-./docker/placeholder/home}:/home/dlb/.codex
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/static/painel.css', timeout=5)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
   # dev herda o mesmo endurecimento de propósito: o que quebrar com FS
   # somente-leitura quebra aqui, no ensaio, e não no primeiro sync de produção.
   # O código em /app é bind mount, então editar no host continua valendo.

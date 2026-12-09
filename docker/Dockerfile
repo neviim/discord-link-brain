@@ -62,6 +62,7 @@ FROM base AS prod
 ENV DLB_MODE=prod
 
 COPY --chown=${UID}:${GID} dlb/ /app/dlb/
+COPY --chown=${UID}:${GID} frontend/ /app/frontend/
 COPY --chown=${UID}:${GID} requirements.txt README.md /app/
 USER ${UID}:${GID}
 

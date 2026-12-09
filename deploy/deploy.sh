@@ -102,7 +102,7 @@ UP_TO_DATE=0
 [[ "\$PREV" == "\$NEW" ]] && UP_TO_DATE=1
 
 ALL_RUNNING=1
-for c in dlb-prod dlb-responder; do
+for c in dlb-prod dlb-responder dlb-painel; do
     running="\$(docker inspect --format '{{.State.Running}}' "\$c" 2>/dev/null || echo false)"
     [[ "\$running" == true ]] || ALL_RUNNING=0
 done
@@ -136,12 +136,12 @@ fi
 
 ./dlb.sh prod up
 
-# dois containers no profile prod: dlb-prod (agendador) e dlb-responder.
+# três containers no profile prod: dlb-prod (agendador), dlb-responder e dlb-painel.
 ok=0
 for _ in \$(seq 1 12); do
     sleep 5
     all_ok=1
-    for c in dlb-prod dlb-responder; do
+    for c in dlb-prod dlb-responder dlb-painel; do
         health="\$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}sem-healthcheck{{end}}' "\$c" 2>/dev/null || echo indisponivel)"
         echo "saúde \$c: \$health"
         [[ "\$health" == healthy || "\$health" == sem-healthcheck ]] || all_ok=0
